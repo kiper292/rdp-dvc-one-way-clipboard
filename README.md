@@ -118,7 +118,7 @@ ones are on the remote PC again.
 - If the disk is full, or you may not write to the folder, the download stops:
   `The files could not be saved:` with the reason, and on a new line `Finished files were kept.`
 - `The file window could not be shown on the main PC.` means that the Open dialog failed there. The reason is
-  in `%LOCALAPPDATA%\clip-plugin-files.log` on the main PC, if it was the first error since the plugin started.
+  in `%LOCALAPPDATA%\clip-plugin-files.log` on the main PC, if it was the first error of a download since the plugin started.
 - A file that is changed on the main PC during the copy can arrive as a mix of old and new, as with any copy
   of a file that is in use.
 - `A file window is already open on the main PC.` means that there is an Open dialog there already, asked for
