@@ -261,10 +261,10 @@ was on it, such as a picture or files, is lost. Do not run `tests.exe` on a main
 test texts would be sent to the remote PC.
 
 `tests.exe` tests the parts of both programs. `live.exe` plays mstsc against the real `clip-plugin.exe` and
-takes about a minute and a quarter. The plugin's Open dialog appears a few times, for a moment, twice over an empty window that fills the screen, and the test
-types into it: leave it alone. `live.exe` registers the plugin for your user and removes it again. It refuses
-to run where the plugin is already registered. While a real mstsc is running, it skips the check that the
-plugin ends by itself.
+takes about a minute and a quarter. The plugin's Open dialog appears a few times, for a moment, twice over an
+empty window that fills the screen, and the test types into it: leave it alone. `live.exe` registers the
+plugin for your user and removes it again. It refuses to run where the plugin is already registered. While a
+real mstsc is running, it skips the check that the plugin ends by itself.
 
 ## License
 

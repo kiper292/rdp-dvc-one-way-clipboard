@@ -174,6 +174,8 @@ namespace ClipPlugin
             // without the keys. One that mstsc's owns comes in front of it and gets them.
             IntPtr mstsc = ActiveMstsc();
             bool tied = mstsc != IntPtr.Zero;
+            IntPtr before = IntPtr.Zero;        // the owner that .NET gave our form
+            int ticks = 0;
             using (var owner = new Form
             {
                 FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
@@ -191,20 +193,22 @@ namespace ClipPlugin
                 {
                     try
                     {
-                        // No longer than it takes: tied together, one that hangs holds up the other.
+                        // Until the dialog has the keys, or for a second if the user has gone elsewhere:
+                        // tied together, one that hangs holds up the other.
                         IntPtr active = GetForegroundWindow();
-                        if (tied && active != owner.Handle && IsOurs(active))
+                        bool has = active != owner.Handle && IsOurs(active);
+                        if (tied && (has || ++ticks >= 10))
                         {
                             tied = false;
-                            SetWindowLongPtr(owner.Handle, Owner, IntPtr.Zero);
+                            SetWindowLongPtr(owner.Handle, Owner, before);
                             ToTop(owner.Handle);
-                            ToTop(active);
+                            if (has) ToTop(active);
                         }
                         if (unwanted.IsSet) CloseDialogs();
                     }
                     catch (Exception error) { Failed(error); }
                 };
-                if (tied) SetWindowLongPtr(owner.Handle, Owner, mstsc);
+                if (tied) before = SetWindowLongPtr(owner.Handle, Owner, mstsc);
                 owner.Show();
                 // Not before: .NET can lose it for a window that is not there yet.
                 if (!tied) owner.TopMost = true;
@@ -223,10 +227,10 @@ namespace ClipPlugin
             }
         }
 
-        // The window of mstsc if it is the active one, else zero.
+        // The window of mstsc if it or one that belongs to it is the active one, else zero.
         static IntPtr ActiveMstsc()
         {
-            IntPtr window = GetForegroundWindow();
+            IntPtr window = GetAncestor(GetForegroundWindow(), 3 /* GA_ROOTOWNER */);
             StringBuilder name = new StringBuilder(32);
             return GetClassName(window, name, name.Capacity) > 0 && name.ToString() == "TscShellContainerClass"
                 ? window : IntPtr.Zero;
@@ -264,6 +268,7 @@ namespace ClipPlugin
 
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, int which);
         [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int process);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
         static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);

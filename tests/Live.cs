@@ -77,7 +77,7 @@ public class FakeFileChannel : IWTSVirtualChannel
     public int Close() { return 0; }
 }
 
-// A full-screen window that Windows takes for mstsc's, in this process: to the plugin that is another program's.
+// A full-screen window that the plugin takes for mstsc's, by its class. It is in this process, not the plugin's.
 class FakeWindow : IDisposable
 {
     delegate IntPtr Procedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
