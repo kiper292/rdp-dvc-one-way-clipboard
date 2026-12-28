@@ -1,4 +1,4 @@
-# rdp-clip
+# One-way clipboard for Remote Desktop
 
 A one-way text clipboard over Remote Desktop: copy on your own PC (the **main PC**), paste on the PC you
 connect to (the **remote PC**). Nothing goes the other way.
@@ -49,6 +49,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 The compiler is part of Windows. The result is `bin\clip-receiver.exe` for the remote PC and
 `bin\clip-plugin.exe` for the main PC.
+The same build also works on the main PC, so `bin\clip-plugin.exe` can be taken from there.
 
 ### 2. Main PC
 
@@ -93,19 +94,23 @@ The compiler is part of Windows. The result is `bin\clip-receiver.exe` for the r
   copy are ignored: the remote clipboard keeps what it had.
 - Each text that arrives replaces what is on the remote clipboard.
 - A text over 1,000,000 bytes in UTF-8 (about 1 MB) is not sent, and the remote clipboard keeps what it had.
-  The tray menu says `last copy too large`. Letters such as Cyrillic ones take two bytes each.
+  The tray menu on the remote PC says `last copy too large`. Letters such as Cyrillic ones take two bytes each.
 - Nothing is stored to be sent later. If the connection was not there yet, or drops in the middle of a copy,
   **copy the text again** once the icon is blue.
 - The same text copied twice within 2 seconds is sent once.
 - **Keep the clipboard redirection of mstsc off** (in mstsc: `Show Options`, `Local Resources`, clear
   `Clipboard`). Otherwise a received text comes back to the main PC and counts as a new copy. The 2 seconds
-  above stop this on a fast connection only; on a slow one the text can go back and forth without end.
+  above stop this for a single copy only: two copies shortly after each other can still go back and forth
+  without end, on any connection. The same goes for every other program that brings the remote clipboard back
+  to the main PC, such as NoMachine with a clipboard in both directions, or Windows' clipboard sync across
+  devices.
 - Do not start mstsc as administrator.
 - The channel needs a real RDP connection. On the remote PC's own console the icon stays grey.
 - While a receiver is connected, the main PC does not go to sleep by itself. The screen can still turn off.
 - If the icon stays grey in an RDP session, check that you registered the plugin and connected again
   afterwards. If the plugin fails to start, it writes the reason to `%LOCALAPPDATA%\clip-plugin.log` on the
-  main PC.
+  main PC. If reading or sending a copy fails later, it writes there the time, the kind of error and the place
+  in the program, for the first such failure since it started.
 
 ## Privacy
 
@@ -116,6 +121,8 @@ The compiler is part of Windows. The result is `bin\clip-receiver.exe` for the r
   get these texts.
 - On the remote PC a text is an ordinary clipboard entry. Other programs there can read it, and clipboard
   history, if it is on, may keep it.
+- Clearing the clipboard on the main PC, as password managers do after a while, does not clear the remote
+  one. A password stays there until the next copy.
 - The plugin never puts anything it receives on your clipboard, and uses no network of its own. The receiver
   never reads the remote clipboard.
 - Neither program writes the copied texts to a file.
@@ -140,6 +147,8 @@ channel that has been silent for 60 seconds. The receiver opens a new channel if
 seconds.
 
 ## Tests
+
+`build.ps1` builds the tests too:
 
 ```
 bin\tests.exe

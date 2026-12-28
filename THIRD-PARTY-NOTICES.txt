@@ -1,3 +1,10 @@
+The channel, tray and COM code (src/Channel.cs, src/Tray.cs and plugin/plugin.cs) was
+copied from claude-notifier, under the MIT License:
+
+Copyright (c) 2026 claude-notifier contributors
+
+Its license text is the MIT License given below, with this copyright line.
+
 Parts of plugin/plugin.cs and src/Channel.cs are based on the RDP DVC plugin samples
 (https://github.com/microsoft/rdp-dvc-plugin-samples):
 
