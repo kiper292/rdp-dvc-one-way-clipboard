@@ -1,0 +1,204 @@
+// The file channel of the main PC: a download on each channel, and the Open dialog that begins it.
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace ClipPlugin
+{
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class FileListener : IWTSListenerCallback
+    {
+        readonly Stopwatch clock;
+        readonly Action<Exception> failed;
+
+        internal FileListener(Stopwatch clock, Action<Exception> failed)
+        {
+            this.clock = clock;
+            this.failed = failed;
+        }
+
+        public int OnNewChannelConnection(IWTSVirtualChannel channel, string data, out bool accept,
+            out IWTSVirtualChannelCallback callback)
+        {
+            accept = false;
+            callback = null;
+            try
+            {
+                callback = new FileCallback(channel, clock, failed);
+                accept = true;
+                return Com.Ok;
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+    }
+
+    // One per open file channel, which is one download. The callbacks only note what came; a thread
+    // of its own does the download and all the writing.
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class FileCallback : IWTSVirtualChannelCallback
+    {
+        const uint MessageLimit = 4000;         // in bytes, as on the text channel
+
+        readonly IWTSVirtualChannel channel;
+        readonly Outgoing outgoing;
+
+        internal FileCallback(IWTSVirtualChannel channel, Stopwatch clock, Action<Exception> failed)
+        {
+            this.channel = channel;
+            Action close = null;                // of the dialog, if one was opened
+            outgoing = new Outgoing(picked => Picker.TryPick(picked, out close), Write,
+                () => clock.ElapsedMilliseconds, failed);
+            Thread download = new Thread(() =>
+            {
+                // Nothing of files may end the process: text goes through it too.
+                try
+                {
+                    outgoing.Run();
+                    if (close != null) close();
+                }
+                catch (Exception e) { failed(e); }
+            }) { IsBackground = true };
+            download.SetApartmentState(ApartmentState.MTA);
+            download.Start();
+        }
+
+        public int OnDataReceived(uint size, IntPtr buffer)
+        {
+            try
+            {
+                if (size > MessageLimit) return Com.Ok;
+                byte[] data = new byte[size];
+                Marshal.Copy(buffer, data, 0, data.Length);
+                outgoing.Received(Encoding.UTF8.GetString(data));
+                return Com.Ok;
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+
+        public int OnClose()
+        {
+            try
+            {
+                outgoing.Close();
+                return Com.Ok;
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+
+        // The channel is not closed here: what is queued must still arrive, and the receiver closes it.
+        void Write(byte[] message)
+        {
+            IntPtr buffer = Marshal.AllocHGlobal(message.Length);
+            try
+            {
+                Marshal.Copy(message, 0, buffer, message.Length);
+                Marshal.ThrowExceptionForHR(channel.Write((uint)message.Length, buffer, IntPtr.Zero));
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+    }
+
+    // The Open dialog, one at a time for the whole process.
+    static class Picker
+    {
+        public static Action<Exception> Failed = e => { };     // set before mstsc is served
+
+        static int open;                        // 1 while there is a dialog
+
+        // False if a dialog is already open. Else picked is called once, on the dialog's thread, with
+        // null if it was cancelled. close ends this dialog, also one that is still coming up, and
+        // does nothing once it has ended.
+        public static bool TryPick(Action<string[]> picked, out Action close)
+        {
+            close = () => { };
+            if (Interlocked.CompareExchange(ref open, 1, 0) != 0) return false;
+            try
+            {
+                var unwanted = new ManualResetEventSlim();
+                Thread thread = new Thread(() =>
+                {
+                    try
+                    {
+                        string[] paths = null;
+                        try { paths = Ask(unwanted); }
+                        // The type and the stack only go to the log: no path.
+                        catch (Exception e) { Failed(e); }
+                        finally { Interlocked.Exchange(ref open, 0); }     // before the answer goes out
+                        picked(paths);
+                    }
+                    catch (Exception e) { Failed(e); }
+                }) { IsBackground = true };
+                thread.SetApartmentState(ApartmentState.STA);
+                thread.Start();
+                close = () =>
+                {
+                    unwanted.Set();
+                    thread.Join(2000);          // so that the next TryPick finds no dialog
+                };
+                return true;
+            }
+            catch (Exception)
+            {
+                Interlocked.Exchange(ref open, 0);
+                throw;
+            }
+        }
+
+        static string[] Ask(ManualResetEventSlim unwanted)
+        {
+            // An owner that is on top brings the dialog in front of mstsc, a full-screen one too.
+            using (var owner = new Form
+            {
+                FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, TopMost = true,
+                StartPosition = FormStartPosition.CenterScreen, Size = Size.Empty
+            })
+            using (var dialog = new OpenFileDialog
+            {
+                Multiselect = true, RestoreDirectory = true,
+                Title = "The remote PC asks for files: choose what to send"
+            })
+            // It ticks while the dialog is up, on this thread: it can reach no other dialog.
+            using (var look = new System.Windows.Forms.Timer { Interval = 100 })
+            {
+                look.Tick += (s, e) =>
+                {
+                    try { if (unwanted.IsSet) CloseDialogs(); }
+                    catch (Exception error) { Failed(error); }
+                };
+                owner.Show();
+                owner.Activate();
+                look.Start();
+                if (unwanted.IsSet || dialog.ShowDialog(owner) != DialogResult.OK) return null;
+                return dialog.FileNames;
+            }
+        }
+
+        // The dialog of this thread and what it has opened itself, the innermost first: the others
+        // are disabled until that one is gone.
+        static void CloseDialogs()
+        {
+            EnumThreadWindows(GetCurrentThreadId(), (window, parameter) =>
+            {
+                StringBuilder name = new StringBuilder(16);
+                if (IsWindowVisible(window) && IsWindowEnabled(window)
+                    && GetClassName(window, name, name.Capacity) > 0 && name.ToString() == "#32770")
+                    PostMessage(window, 0x10 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }, IntPtr.Zero);
+        }
+
+        delegate bool EnumProc(IntPtr window, IntPtr parameter);
+
+        [DllImport("kernel32.dll")] static extern int GetCurrentThreadId();
+        [DllImport("user32.dll")] static extern bool EnumThreadWindows(int thread, EnumProc each, IntPtr parameter);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    }
+}

@@ -1,6 +1,7 @@
 // Plays mstsc on this PC against the real clip-plugin.exe. Run bin\live.exe after build.ps1; it takes
 // about a minute and a half and leaves nothing in the registry. It uses the clipboard: copy nothing
-// while it runs. The clipboard's text is put back; anything else that was on it is lost.
+// while it runs. The clipboard's text is put back; anything else that was on it is lost. The plugin's
+// Open dialog appears a few times and is worked by the test: leave it alone.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -20,13 +21,11 @@ using ClipPlugin;
 public class FakeMstsc : IWTSVirtualChannelManager, IWTSListener, IWTSVirtualChannel
 {
     public readonly BlockingCollection<string> Written = new BlockingCollection<string>();
-    public string ChannelName;
-    public IWTSListenerCallback Callback;
+    public readonly Dictionary<string, IWTSListenerCallback> Callbacks = new Dictionary<string, IWTSListenerCallback>();
 
     public int CreateListener(string name, uint flags, IWTSListenerCallback callback, out IWTSListener listener)
     {
-        ChannelName = name;
-        Callback = callback;
+        Callbacks[name] = callback;
         listener = this;
         return 0;
     }
@@ -48,6 +47,34 @@ public class FakeMstsc : IWTSVirtualChannelManager, IWTSListener, IWTSVirtualCha
     public int Close() { return 0; }
 }
 
+// One channel for files: the messages as they are.
+[ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+public class FakeFileChannel : IWTSVirtualChannel
+{
+    public readonly BlockingCollection<byte[]> Written = new BlockingCollection<byte[]>();
+    // The write of this block of data, counted from 1, waits until Release and says so in Held.
+    public int HoldAt;
+    public bool Gone;           // the writes fail, as on a channel that was closed
+    public readonly ManualResetEventSlim Held = new ManualResetEventSlim(), Release = new ManualResetEventSlim();
+    int blocks;
+
+    public int Write(uint size, IntPtr buffer, IntPtr reserved)
+    {
+        byte[] data = new byte[size];
+        Marshal.Copy(buffer, data, 0, data.Length);
+        if (FileFrame.IsData(data) && Interlocked.Increment(ref blocks) == HoldAt)
+        {
+            Held.Set();
+            Release.Wait(10000);
+        }
+        if (Gone) return unchecked((int)0x80004005);    // E_FAIL
+        Written.Add(data);
+        return 0;
+    }
+
+    public int Close() { return 0; }
+}
+
 static class Live
 {
     const int Quiet = 1500;                     // well over the plugin's debounce of 150 ms
@@ -55,6 +82,27 @@ static class Live
     static readonly string Exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "clip-plugin.exe");
     static readonly string[] Keys = { Registration.AddInKey, Registration.ClsidKey };
     static int skipped;
+
+    // Of the dialog. A name of this run, so that what Windows notes of the files can be found again.
+    const string Title = "The remote PC asks for files: choose what to send";
+    static readonly string Mark = "rdp-clip-live-" + Guid.NewGuid().ToString("N");
+    static readonly string Folder = Path.Combine(Path.GetTempPath(), Mark);
+    static readonly string Log = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "clip-plugin.log");
+
+    delegate bool EnumProc(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc each, IntPtr parameter);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, int which);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window, int which);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr wParam, string lParam,
+        int flags, int milliseconds, out IntPtr result);
 
     [DllImport("ole32.dll")]
     static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, int context, ref Guid iid,
@@ -76,6 +124,8 @@ static class Live
             return 1;
         }
         DateTime start = DateTime.Now.AddSeconds(-1);
+        // A log that is there is the user's: it is put back.
+        byte[] log = File.Exists(Log) ? File.ReadAllBytes(Log) : null;
         try
         {
             Checks(start);
@@ -92,6 +142,7 @@ static class Live
             try { Cleanup(start); }
             finally
             {
+                RemoveTraces(log);
                 // Last, when no plugin of this run is left to send it anywhere.
                 if (string.IsNullOrEmpty(saved)) OnClipboard(Clipboard.Clear);
                 else OnClipboard(() => Clipboard.SetText(saved));
@@ -171,11 +222,13 @@ static class Live
         Process[] mstsc = Process.GetProcessesByName("mstsc");
         if (mstsc.Length > 0)
         {
+            FileChecks(server, first, second);
             Console.WriteLine("skip 8 a real mstsc is running, so the plugin has to stay");
             skipped++;
         }
         else
         {
+            FileChecks(server, first, second);
             bool ended = server.WaitForExit(130000);
             int seconds = (int)silence.Elapsed.TotalSeconds;
             // Not sooner than the silent channel is dropped, and with 0: a crash ends a process too.
@@ -188,8 +241,235 @@ static class Live
             "exit " + code + ", left: " + string.Join(", ", Keys.Where(Exists)));
     }
 
+    // The text channel of the second is still open, the first's is closed.
+    static void FileChecks(Process server, FakeMstsc first, FakeMstsc second)
+    {
+        Directory.CreateDirectory(Folder);
+        string big = Path.Combine(Folder, Mark + "-big.bin"), empty = Path.Combine(Folder, Mark + "-empty.txt");
+        byte[] content = new byte[300000];
+        new Random(1).NextBytes(content);
+        File.WriteAllBytes(big, content);
+        File.WriteAllBytes(empty, new byte[0]);
+        string both = "\"" + big + "\" \"" + empty + "\"";
+
+        FakeFileChannel channel = new FakeFileChannel { HoldAt = 3 };
+        IWTSVirtualChannelCallback callback = AcceptFile(first, channel, "F1 a file channel is accepted");
+        Send(callback, "pick");
+        IntPtr dialog = Dialog(server);
+        Check("F1 pick shows a dialog of the plugin with its title", dialog != IntPtr.Zero, "none within 10 s");
+        Check("F1 it stays on top", OnTop(dialog), "neither it nor an owner is topmost");
+
+        FakeFileChannel other = new FakeFileChannel();
+        IWTSVirtualChannelCallback otherCallback = AcceptFile(second, other, "F2 a second file channel is accepted");
+        Send(otherCallback, "pick");
+        string line = NextLine(other);
+        Check("F2 a second pick meanwhile gives busy", line == "busy", line ?? "nothing");
+        Within(10, () => otherCallback.OnClose());
+
+        Choose(dialog, both);
+        line = NextLine(channel);
+        Check("F3 the two files are offered", line == "files\t2\t300000", line ?? "nothing");
+
+        Send(callback, "go");
+        line = NextLine(channel);
+        Check("F4 the first file begins", line == FileLine(big, 300000), line ?? "nothing");
+        Check("F5 the plugin is in the middle of the file", channel.Held.Wait(10000), "no third block");
+        string text = "during a download";
+        Copy(text);
+        Arrives("F5 a text copied between two blocks arrives", second, text);
+        Check("F5 and the file is not complete yet", channel.Written.Count == 2, channel.Written.Count + " messages");
+        channel.Release.Set();
+
+        MemoryStream got = new MemoryStream();
+        long acked = 0;
+        byte[] message;
+        while (channel.Written.TryTake(out message, 5000) && FileFrame.IsData(message))
+        {
+            got.Write(message, 1, message.Length - 1);
+            while (got.Length - acked >= FileFrame.AckBytes) Send(callback, "ack\t" + (acked += FileFrame.AckBytes));
+            message = null;
+        }
+        line = message == null ? null : FileFrame.Text(message);
+        Check("F4 it arrives byte for byte", line == "end" && got.ToArray().SequenceEqual(content),
+            got.Length + " bytes, then " + (line ?? "nothing"));
+        string begins = NextLine(channel), ends = NextLine(channel), done = NextLine(channel);
+        Check("F4 the empty one too, then done",
+            begins == FileLine(empty, 0) && ends == "end" && done == "done", begins + ", " + ends + ", " + done);
+        Within(10, () => callback.OnClose());
+
+        channel = new FakeFileChannel();
+        callback = AcceptFile(first, channel, "F6 a new channel");
+        dialog = Pick(server, callback, "F6 the next pick shows a dialog");
+        PostMessage(dialog, 0x111 /* WM_COMMAND */, new IntPtr(2) /* IDCANCEL */, IntPtr.Zero);
+        line = NextLine(channel);
+        Check("F6 cancel in the dialog gives none", line == "none", line ?? "nothing");
+        Within(10, () => callback.OnClose());
+
+        foreach (bool close in new[] { false, true })
+        {
+            channel = new FakeFileChannel();
+            callback = AcceptFile(first, channel, "F6 a new channel");
+            Pick(server, callback, "F6 a dialog");
+            if (close) Within(10, () => callback.OnClose());
+            else Send(callback, "cancel");
+            Check("F6 the dialog closes with " + (close ? "OnClose" : "cancel"), Gone(server), "still there after 5 s");
+            Check("F6 and nothing is written", NextLine(channel) == null, "a message");
+        }
+
+        // Over while the dialog is coming up, or before: none must stay, and the next one must appear.
+        foreach (int delay in new[] { 0, 20, 100 })
+        {
+            channel = new FakeFileChannel();
+            callback = AcceptFile(first, channel, "F6 a new channel");
+            Send(callback, "pick");
+            Thread.Sleep(delay);
+            Send(callback, "cancel");
+            Thread.Sleep(1000);
+            Check("F6 cancel " + delay + " ms after pick leaves no dialog", Gone(server), "one is there");
+        }
+
+        channel = new FakeFileChannel { HoldAt = 2 };
+        callback = AcceptFile(first, channel, "F6 a new channel");
+        dialog = Pick(server, callback, "F6 a pick after all that shows a dialog");
+        Choose(dialog, "\"" + big + "\"");
+        line = NextLine(channel);
+        Check("F6 one file is offered", line == "files\t1\t300000", line ?? "nothing");
+        Send(callback, "go");
+        Check("F6 the file is being sent", channel.Held.Wait(10000) && !Free(big), "no second block, or not open");
+        Within(10, () => callback.OnClose());
+        channel.Gone = true;
+        channel.Release.Set();
+        Stopwatch wait = Stopwatch.StartNew();
+        while (!Free(big) && wait.ElapsedMilliseconds < 5000) Thread.Sleep(50);
+        Check("F6 OnClose in the middle of a file leaves it free", Free(big), "held after 5 s");
+
+        bool logged = File.Exists(Log) && File.GetLastWriteTime(Log) >= server.StartTime;
+        Check("F6 and none of this is logged", !logged, logged ? File.ReadAllText(Log) : "");
+    }
+
+    static IWTSVirtualChannelCallback AcceptFile(FakeMstsc mstsc, FakeFileChannel channel, string name)
+    {
+        IWTSListenerCallback listener;
+        if (!mstsc.Callbacks.TryGetValue(FileFrame.ChannelName, out listener))
+            throw new Exception("FAIL " + name + " (got: nobody listens on " + FileFrame.ChannelName + ")");
+        bool accept = false;
+        IWTSVirtualChannelCallback callback = null;
+        int hr = Within(10, () => listener.OnNewChannelConnection(channel, null, out accept, out callback));
+        if (hr != 0 || !accept || callback == null) throw new Exception("FAIL " + name + " (got: 0x" + hr.ToString("X8") + ")");
+        return callback;
+    }
+
+    // Null if nothing comes or it is not a line.
+    static string NextLine(FakeFileChannel channel)
+    {
+        byte[] message;
+        return channel.Written.TryTake(out message, 3000) ? FileFrame.Text(message) : null;
+    }
+
+    static string FileLine(string path, long size)
+    {
+        return "file\t" + size + "\t" + File.GetLastWriteTimeUtc(path).Ticks + "\t" + Path.GetFileName(path);
+    }
+
+    static bool Free(string path)
+    {
+        try
+        {
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) return true;
+        }
+        catch (IOException) { return false; }
+    }
+
+    static IntPtr Pick(Process server, IWTSVirtualChannelCallback channel, string name)
+    {
+        Send(channel, "pick");
+        IntPtr dialog = Dialog(server);
+        Check(name, dialog != IntPtr.Zero, "none within 10 s");
+        return dialog;
+    }
+
+    // The visible dialogs of one process. No other program's window is ever touched.
+    static List<IntPtr> Dialogs(Process process)
+    {
+        List<IntPtr> found = new List<IntPtr>();
+        EnumWindows((window, parameter) =>
+        {
+            int id;
+            GetWindowThreadProcessId(window, out id);
+            StringBuilder name = new StringBuilder(16);
+            if (id == process.Id && IsWindowVisible(window)
+                && GetClassName(window, name, name.Capacity) > 0 && name.ToString() == "#32770")
+                found.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    // The Open dialog, once its file name box is there; zero after 10 s.
+    static IntPtr Dialog(Process process)
+    {
+        Stopwatch wait = Stopwatch.StartNew();
+        do
+        {
+            foreach (IntPtr window in Dialogs(process))
+            {
+                StringBuilder title = new StringBuilder(200);
+                GetWindowText(window, title, title.Capacity);
+                if (title.ToString() == Title && GetDlgItem(window, 1148) != IntPtr.Zero) return window;
+            }
+            Thread.Sleep(50);
+        }
+        while (wait.ElapsedMilliseconds < 10000);
+        return IntPtr.Zero;
+    }
+
+    static bool Gone(Process process)
+    {
+        Stopwatch wait = Stopwatch.StartNew();
+        while (Dialogs(process).Count > 0)
+        {
+            if (wait.ElapsedMilliseconds >= 5000) return false;
+            Thread.Sleep(50);
+        }
+        return true;
+    }
+
+    static bool OnTop(IntPtr window)
+    {
+        for (; window != IntPtr.Zero; window = GetWindow(window, 4 /* GW_OWNER */))
+            if ((GetWindowLong(window, -20 /* GWL_EXSTYLE */) & 8 /* WS_EX_TOPMOST */) != 0) return true;
+        return false;
+    }
+
+    // Types into the file name box and presses OK.
+    static void Choose(IntPtr dialog, string names)
+    {
+        Thread.Sleep(300);              // the dialog fills the box as it comes up
+        IntPtr result;
+        SendMessageTimeout(GetDlgItem(dialog, 1148), 0xC /* WM_SETTEXT */, IntPtr.Zero, names, 2 /* abort if hung */, 5000, out result);
+        PostMessage(dialog, 0x111 /* WM_COMMAND */, new IntPtr(1) /* IDOK */, IntPtr.Zero);
+    }
+
+    static void RemoveTraces(byte[] log)
+    {
+        try
+        {
+            if (log != null) File.WriteAllBytes(Log, log);
+            else File.Delete(Log);
+            if (Directory.Exists(Folder)) Directory.Delete(Folder, true);
+            // The dialog puts what was chosen into the recent files.
+            foreach (string link in Directory.GetFiles(Environment.GetFolderPath(Environment.SpecialFolder.Recent), Mark + "*"))
+                File.Delete(link);
+        }
+        catch (Exception e) { Console.WriteLine("cleanup: " + e.Message); }
+    }
+
     static void Cleanup(DateTime start)
     {
+        // A check that failed may have left a dialog open.
+        foreach (Process p in Started(start))
+            foreach (IntPtr dialog in Dialogs(p))
+                PostMessage(dialog, 0x10 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
         try { Run("unregister"); }
         catch (Exception e) { Console.WriteLine("cleanup: " + e.Message); }
         foreach (string key in Keys.Where(Exists))
@@ -274,15 +554,15 @@ static class Live
     static void Listen(IWTSPlugin plugin, FakeMstsc mstsc, string name)
     {
         int hr = Within(10, () => plugin.Initialize(mstsc));
-        Check(name, hr == 0 && mstsc.ChannelName == "rdp-clip" && mstsc.Callback != null,
-            "0x" + hr.ToString("X8") + ", " + mstsc.ChannelName);
+        Check(name, hr == 0 && mstsc.Callbacks.ContainsKey("rdp-clip"),
+            "0x" + hr.ToString("X8") + ", " + string.Join(" ", mstsc.Callbacks.Keys));
     }
 
     static IWTSVirtualChannelCallback Accept(FakeMstsc mstsc, string name)
     {
         bool accept = false;
         IWTSVirtualChannelCallback channel = null;
-        int hr = Within(10, () => mstsc.Callback.OnNewChannelConnection(mstsc, null, out accept, out channel));
+        int hr = Within(10, () => mstsc.Callbacks["rdp-clip"].OnNewChannelConnection(mstsc, null, out accept, out channel));
         Check(name, hr == 0 && accept && channel != null, "0x" + hr.ToString("X8"));
         return channel;
     }

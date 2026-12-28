@@ -16,7 +16,9 @@ static partial class Tests
         public Action<string[]> Picked;         // the callback of the dialog, once it is open
         public int Picks;
         public bool Busy, Broken;               // no second dialog; every write throws
+        public Exception Failing;               // what the dialog throws
         public Exception Failure;               // what came out of Run
+        public readonly BlockingCollection<Exception> Failed = new BlockingCollection<Exception>();
         // While Open is reset, a write waits in it and says so in Waiting.
         public readonly ManualResetEventSlim Open = new ManualResetEventSlim(true), Waiting = new ManualResetEventSlim();
         long now;
@@ -28,6 +30,7 @@ static partial class Tests
                 picked =>
                 {
                     Picks++;
+                    if (Failing != null) throw Failing;
                     if (Busy) return false;
                     Picked = picked;
                     return true;
@@ -42,7 +45,8 @@ static partial class Tests
                     }
                     Written.Add(message);
                 },
-                () => Interlocked.Read(ref now));
+                () => Interlocked.Read(ref now),
+                Failed.Add);
             thread = new Thread(() =>
             {
                 try { Outgoing.Run(); }
@@ -293,6 +297,14 @@ static partial class Tests
             s.Broken = true;
             s.Say("ack\t131072");
             Check("stop: a write that throws", s.Returned() && s.Failure == null && Free(big));
+            Check("stop: a channel that is gone is no failure", s.Failed.Count == 0);
+        }
+        using (var s = new Sending())
+        {
+            s.Failing = new InvalidOperationException();
+            s.Say("pick");
+            Check("stop: a pick that throws is reported", s.Returned() && s.Failure == null
+                && s.Failed.Count == 1 && s.Failed.Take() == s.Failing);
         }
     }
 

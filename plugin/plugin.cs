@@ -193,9 +193,11 @@ namespace ClipPlugin
         readonly Channels channels;
         readonly ClipSender sender;
         readonly Stopwatch clock;
+        readonly Action<Exception> failed;
 
-        internal Plugin(Channels channels, ClipSender sender, Stopwatch clock)
+        internal Plugin(Channels channels, ClipSender sender, Stopwatch clock, Action<Exception> failed)
         {
+            this.failed = failed;
             this.channels = channels;
             this.sender = sender;
             this.clock = clock;
@@ -203,12 +205,22 @@ namespace ClipPlugin
 
         public int Initialize(IWTSVirtualChannelManager manager)
         {
+            int result;
             try
             {
                 IWTSListener listener;
-                return manager.CreateListener(Registration.ChannelName, 0, this, out listener);
+                result = manager.CreateListener(Registration.ChannelName, 0, this, out listener);
             }
             catch (Exception) { return Com.Fail; }
+            // Files are extra: without them text is served all the same.
+            try
+            {
+                IWTSListener listener;
+                Marshal.ThrowExceptionForHR(manager.CreateListener(
+                    FileFrame.ChannelName, 0, new FileListener(clock, failed), out listener));
+            }
+            catch (Exception e) { failed(e); }
+            return result;
         }
 
         public int Connected() { return Com.Ok; }
@@ -299,9 +311,11 @@ namespace ClipPlugin
         readonly Channels channels;
         readonly ClipSender sender;
         readonly Stopwatch clock;
+        readonly Action<Exception> failed;
 
-        internal Factory(Channels channels, ClipSender sender, Stopwatch clock)
+        internal Factory(Channels channels, ClipSender sender, Stopwatch clock, Action<Exception> failed)
         {
+            this.failed = failed;
             this.channels = channels;
             this.sender = sender;
             this.clock = clock;
@@ -313,7 +327,7 @@ namespace ClipPlugin
             try
             {
                 if (outer != IntPtr.Zero) return unchecked((int)0x80040110);    // CLASS_E_NOAGGREGATION
-                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, sender, clock));
+                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, sender, clock, failed));
                 try { return Marshal.QueryInterface(unknown, ref iid, out instance); }
                 finally { Marshal.Release(unknown); }
             }
@@ -399,14 +413,13 @@ namespace ClipPlugin
         }
 
         // Writes the first failure it gets to the log, and nothing of the later ones. No message: it
-        // could hold copied text.
+        // could hold copied text. Safe to call from any thread.
         internal static Action<Exception> FirstTo(string log)
         {
-            bool written = false;
+            int written = 0;
             return e =>
             {
-                if (written) return;
-                written = true;
+                if (Interlocked.Exchange(ref written, 1) != 0) return;
                 try { File.WriteAllText(log, DateTime.Now + "\r\n" + e.GetType().FullName + "\r\n" + e.StackTrace); }
                 catch (Exception) { }
             };
@@ -431,16 +444,18 @@ namespace ClipPlugin
             Guid clsid = new Guid(Registration.Clsid);
             Channels channels = new Channels();
             ClipSender sender = new ClipSender();
+            Action<Exception> failed = FirstTo(log);     // one for all: the log holds one failure
+            Picker.Failed = failed;
             // Before mstsc is served: a plugin that cannot watch must not look as if it worked.
             using (new ClipboardWatcher(text =>
             {
                 long now = clock.ElapsedMilliseconds;
                 channels.Broadcast(sender.Plan(text, now), now);
-            }, FirstTo(log)))
+            }, failed))
             {
                 int cookie;
                 // local server, for many clients, suspended until resumed
-                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, sender, clock), 4, 1 | 4, out cookie));
+                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, sender, clock, failed), 4, 1 | 4, out cookie));
                 Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
                 WhileNeeded(channels, clock);
                 Com.CoRevokeClassObject(cookie);

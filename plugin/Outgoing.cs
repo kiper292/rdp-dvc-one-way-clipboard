@@ -13,6 +13,8 @@ namespace ClipPlugin
         readonly Func<Action<string[]>, bool> pick;
         readonly Action<byte[]> write;      // called by Run only, and not under the lock
         readonly Func<long> clock;
+        readonly Action<Exception> failed;
+        bool gone;                          // a write failed; Run's thread only
 
         readonly object gate = new object();    // for all below
         long heard;                             // when the last line came
@@ -22,11 +24,14 @@ namespace ClipPlugin
         long sent, acked;                       // bytes of file data, over all files
 
         // pick: false if a dialog is already open; else calls back once, on any thread, null if cancelled.
-        public Outgoing(Func<Action<string[]>, bool> pick, Action<byte[]> write, Func<long> clock)
+        // write throws if the channel is gone. failed gets whatever else ends Run.
+        public Outgoing(Func<Action<string[]>, bool> pick, Action<byte[]> write, Func<long> clock,
+            Action<Exception> failed)
         {
             this.pick = pick;
             this.write = write;
             this.clock = clock;
+            this.failed = failed;
             heard = clock();
         }
 
@@ -62,9 +67,12 @@ namespace ClipPlugin
         // On a thread of its own, until the download has ended in one way or another.
         public void Run()
         {
-            // A channel that is gone, for one: there is nobody left to tell.
             try { Serve(); }
-            catch (Exception) { }
+            catch (Exception e)
+            {
+                // A channel that is gone is how a download may end: there is nobody left to tell.
+                if (!gone) failed(e);
+            }
         }
 
         void Serve()
@@ -144,7 +152,7 @@ namespace ClipPlugin
                         return true;
                     }
                     lock (gate) sent += count;      // before the write: its ack may come at once
-                    write(FileFrame.Data(block, count));
+                    Write(FileFrame.Data(block, count));
                     left -= count;
                 }
                 Say("end");
@@ -191,7 +199,17 @@ namespace ClipPlugin
 
         void Say(string line)
         {
-            write(FileFrame.Line(line));
+            Write(FileFrame.Line(line));
+        }
+
+        void Write(byte[] message)
+        {
+            try { write(message); }
+            catch (Exception)
+            {
+                gone = true;
+                throw;
+            }
         }
     }
 }
