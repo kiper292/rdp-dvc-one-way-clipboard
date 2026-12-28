@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -39,6 +42,9 @@ static partial class Tests
         Check("status: too large", Status.Copy(LastCopy.TooBig, at) == "last copy too large (14:32:07)");
         Check("status: not set", Status.Copy(LastCopy.Failed, at) == "last copy could not be set (14:32:07)");
 
+        MessageTests();
+        IconTests();
+
         // The tests use the user's clipboard: its text goes back, whatever happens.
         string saved = Clipboard.GetText();
         try { ClipboardTests(); }
@@ -48,6 +54,50 @@ static partial class Tests
             if (saved != "") Clipboard.SetDataObject(saved, true, 100, 100);
             else Clipboard.Clear();
         }
+    }
+
+    static string Message(DownloadState state, string error = null, params string[] failed)
+    {
+        return Messages.For(new DownloadProgress { State = state, Error = error, Failed = new List<string>(failed) });
+    }
+
+    static void MessageTests()
+    {
+        Check("message: none", Message(DownloadState.Done) == null && Message(DownloadState.Nothing) == null
+            && Message(DownloadState.Cancelled) == null);
+        Check("message: busy", Message(DownloadState.Busy) == "A file window is already open on the main PC.");
+        Check("message: no channel", Message(DownloadState.NoChannel)
+            == "The main PC does not offer files. Update clip-plugin.exe there and connect again.");
+        Check("message: lost", Message(DownloadState.Lost)
+            == "The connection to the main PC was lost. Finished files were kept.");
+        Check("message: disk", Message(DownloadState.DiskError, "Disk full.") == "The files could not be saved: Disk full.");
+        Check("message: failed files", Message(DownloadState.Done, null, "a.txt", "b.txt")
+            == "These files could not be copied:\na.txt\nb.txt");
+        string[] names = Enumerable.Range(1, 13).Select(i => "f" + i).ToArray();
+        Check("message: ten names", Message(DownloadState.Done, null, names.Take(10).ToArray())
+            == "These files could not be copied:\n" + string.Join("\n", names.Take(10)));
+        Check("message: at most ten names", Message(DownloadState.Done, null, names)
+            == "These files could not be copied:\n" + string.Join("\n", names.Take(10)) + "\nand 3 more");
+    }
+
+    static void IconTests()
+    {
+        Color grey = Color.FromArgb(0x80, 0x80, 0x80), blue = Color.FromArgb(0x1E, 0x6F, 0xFF);
+        foreach (int size in new[] { 16, 24, 32 })
+            using (Bitmap one = Tray.Clipboard(grey, size))
+            using (Bitmap other = Tray.Clipboard(blue, size))
+            {
+                int last = size - 1;
+                var pixels = from x in Enumerable.Range(0, size) from y in Enumerable.Range(0, size) select new Point(x, y);
+                Check("icon " + size + ": its size", one.Width == size && one.Height == size);
+                Check("icon " + size + ": grey and blue differ",
+                    pixels.Any(at => one.GetPixel(at.X, at.Y) != other.GetPixel(at.X, at.Y)));
+                Check("icon " + size + ": the corners are transparent", new[] { one, other }.All(b =>
+                    b.GetPixel(0, 0).A == 0 && b.GetPixel(last, 0).A == 0 && b.GetPixel(0, last).A == 0
+                    && b.GetPixel(last, last).A == 0));
+                Check("icon " + size + ": the middle is white", new[] { one, other }.All(b =>
+                    b.GetPixel(size / 2, size / 2).ToArgb() == Color.White.ToArgb()));
+            }
     }
 
     static void ClipboardTests()
@@ -61,7 +111,7 @@ static partial class Tests
 
         Check("clipboard: a refused text gives false, no exception", !Tray.SetText(""));
 
-        using (var tray = new Tray(() => false))
+        using (var tray = new Tray(() => false, () => 0))
         {
             var worker = new Thread(() => tray.Apply("from another thread"));
             worker.Start();

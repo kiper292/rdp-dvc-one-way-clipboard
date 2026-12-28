@@ -20,7 +20,7 @@ static class Program
             Stopwatch watch = Stopwatch.StartNew();
             Func<long> clock = () => watch.ElapsedMilliseconds;
             ChannelThread channel = null;
-            using (var tray = new Tray(() => channel != null && channel.Connected))
+            using (var tray = new Tray(() => channel != null && channel.Connected, clock))
             {
                 channel = new ChannelThread(new Protocol(tray.Apply, tray.TooBig), clock);
                 channel.Start();

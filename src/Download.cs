@@ -5,7 +5,7 @@ using System.Threading;
 
 class Download
 {
-    const int Round = 200, StopLimit = 2000;
+    const int Round = 200, StopLimit = 2000, LastWait = 1000;
 
     readonly Func<long> clock;
     readonly AutoResetEvent wake = new AutoResetEvent(false);
@@ -30,7 +30,11 @@ class Download
     {
         Incoming.Cancel();
         wake.Set();
-        if (thread.IsAlive && !thread.Join(StopLimit)) stop.Set();
+        if (thread.IsAlive && !thread.Join(StopLimit))
+        {
+            stop.Set();
+            thread.Join(LastWait);      // for the unfinished file to be deleted, also at exit
+        }
     }
 
     void Run()

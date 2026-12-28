@@ -39,27 +39,30 @@ class Tray : ApplicationContext
     LastCopy last;                              // this and lastAt: on the tray's thread only
     DateTime lastAt;
 
-    readonly Icon grey = Dot(Color.FromArgb(0x80, 0x80, 0x80));
-    readonly Icon blue = Dot(Color.FromArgb(0x1E, 0x6F, 0xFF));
+    readonly Icon grey = Clipboard(Color.FromArgb(0x80, 0x80, 0x80));
+    readonly Icon blue = Clipboard(Color.FromArgb(0x1E, 0x6F, 0xFF));
 
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly ToolStripMenuItem connection = new ToolStripMenuItem { Enabled = false };
     readonly ToolStripMenuItem copy = new ToolStripMenuItem { Enabled = false };
+    readonly ToolStripMenuItem download = new ToolStripMenuItem("Download file\u2026");
+    readonly DownloadUi downloads;
     readonly NotifyIcon icon = new NotifyIcon();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 500 };
 
-    public Tray(Func<bool> connected)
+    public Tray(Func<bool> connected, Func<long> clock)
     {
         this.connected = connected;
+        downloads = new DownloadUi(clock);
         // Made now: the first text can arrive at once, and BeginInvoke needs the handle.
         ui.CreateControl();
 
         menu.Items.Add(connection);
         menu.Items.Add(copy);
         menu.Items.Add(new ToolStripSeparator());
-        // Files are to come: the item keeps their place.
-        menu.Items.Add(new ToolStripMenuItem("Download file\u2026") { Enabled = false, ToolTipText = "coming later" });
-        menu.Items.Add("Exit", null, (s, e) => ExitThread());
+        download.Click += (s, e) => downloads.Begin();
+        menu.Items.Add(download);
+        menu.Items.Add("Exit", null, (s, e) => downloads.Exit(ExitThread));
 
         icon.ContextMenuStrip = menu;
         // The menu is filled when it opens. A button that goes down comes first: the menu is placed
@@ -95,7 +98,7 @@ class Tray : ApplicationContext
         {
             try
             {
-                Clipboard.SetText(text);
+                System.Windows.Forms.Clipboard.SetText(text);      // Clipboard alone is the icon here
                 return true;
             }
             catch (ExternalException) { }
@@ -119,11 +122,12 @@ class Tray : ApplicationContext
         icon.Text = Status.Connection(now);
     }
 
-    // Brings the status lines up to date.
+    // Brings the status lines and the download item up to date.
     void Fill()
     {
         connection.Text = Status.Connection(connected());
         copy.Text = Status.Copy(last, lastAt);
+        download.Enabled = connected() && !downloads.Busy;
         menu.PerformLayout();
     }
 
@@ -136,19 +140,45 @@ class Tray : ApplicationContext
             .Invoke(icon, null);
     }
 
-    static Icon Dot(Color color)
+    static Icon Clipboard(Color color)
     {
-        Size size = SystemInformation.SmallIconSize;
-        using (var bitmap = new Bitmap(size.Width, size.Height))
-        {
-            using (Graphics g = Graphics.FromImage(bitmap))
-            using (var brush = new SolidBrush(color))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillEllipse(brush, 1, 1, size.Width - 2, size.Height - 2);
-            }
+        using (Bitmap bitmap = Clipboard(color, SystemInformation.SmallIconSize.Width))
             return Icon.FromHandle(bitmap.GetHicon());      // to be destroyed by us
+    }
+
+    // A clipboard with an arrow down, drawn in a space of 16 x 16 and scaled to the size.
+    public static Bitmap Clipboard(Color color, int size)
+    {
+        var bitmap = new Bitmap(size, size);
+        using (Graphics g = Graphics.FromImage(bitmap))
+        using (var fill = new SolidBrush(color))
+        using (var edge = new Pen(color, 1))
+        using (GraphicsPath board = Rounded(2, 2, 12, 14, 1.5f))
+        using (GraphicsPath clip = Rounded(5, 0.5f, 6, 3.5f, 1))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.ScaleTransform(size / 16f, size / 16f);
+            g.FillPath(fill, board);
+            g.FillPath(Brushes.White, clip);
+            g.DrawPath(edge, clip);
+            // The arrow: its shaft and its head.
+            g.FillRectangle(Brushes.White, 6.725f, 5.5f, 2.55f, 4.25f);
+            g.FillPolygon(Brushes.White, new[] { new PointF(4.25f, 9.325f), new PointF(11.75f, 9.325f), new PointF(8, 14) });
         }
+        return bitmap;
+    }
+
+    static GraphicsPath Rounded(float x, float y, float width, float height, float radius)
+    {
+        var path = new GraphicsPath();
+        float d = 2 * radius;
+        path.AddArc(x, y, d, d, 180, 90);
+        path.AddArc(x + width - d, y, d, d, 270, 90);
+        path.AddArc(x + width - d, y + height - d, d, d, 0, 90);
+        path.AddArc(x, y + height - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     protected override void Dispose(bool disposing)
@@ -156,14 +186,15 @@ class Tray : ApplicationContext
         if (disposing)
         {
             timer.Dispose();
-            icon.Visible = false;       // or the dot stays in the tray until the mouse passes over it
+            downloads.Dispose();
+            icon.Visible = false;       // or the icon stays in the tray until the mouse passes over it
             icon.Dispose();
             menu.Dispose();
             ui.Dispose();
-            foreach (Icon dot in new[] { grey, blue })
+            foreach (Icon drawn in new[] { grey, blue })
             {
-                DestroyIcon(dot.Handle);
-                dot.Dispose();
+                DestroyIcon(drawn.Handle);
+                drawn.Dispose();
             }
         }
         base.Dispose(disposing);
