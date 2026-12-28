@@ -15,6 +15,8 @@ static partial class Tests
     static int Main()
     {
         ClipTests();
+        ProtocolTests();
+        ChannelTests();
         Console.WriteLine(failures == 0 ? "all passed" : failures + " failed");
         return failures == 0 ? 0 : 1;
     }

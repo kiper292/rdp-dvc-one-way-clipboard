@@ -7,17 +7,19 @@ class Protocol
     const long BeatEvery = 10000, DeadAfter = 30000;
 
     readonly Action<string> applyText;
+    readonly Action tooBig;
     readonly object gate = new object();
+    readonly Reassembler copy = new Reassembler();
     long beatSent, heard;       // heard: the last line, or the opening of the channel
     bool answered;
 
-    // tooBig is not called yet: the plugin sends one fixed text only.
     public Protocol(Action<string> applyText, Action tooBig)
     {
         this.applyText = applyText;
+        this.tooBig = tooBig;
     }
 
-    // The plugin has answered a beat on the current channel.
+    // The plugin has sent something on the current channel.
     public bool Answered { get { lock (gate) return answered; } }
 
     // The first lines on a new channel. These and "beat" are all that is ever written to it.
@@ -27,6 +29,7 @@ class Protocol
         {
             beatSent = heard = now;
             answered = false;
+            copy.Reset();       // the rest of an unfinished copy will not come
         }
         return new List<string> { "hello\t1", "beat" };
     }
@@ -45,16 +48,19 @@ class Protocol
         return lines;
     }
 
+    // "beat", a chunk of a copy or "toobig".
     public void Received(string line, long now)
     {
+        string text;
         lock (gate)
         {
             heard = now;
-            if (line == "beat") answered = true;
+            answered = true;
+            text = copy.Add(line);
         }
-        // clip, id, seq, total, text: the text is the rest, tabs included.
-        string[] f = line.Split(new[] { '\t' }, 5);
-        if (f.Length == 5 && f[0] == "clip") applyText(f[4]);
+        // Outside the lock: the callbacks may take their time or ask for our state.
+        if (text != null) applyText(text);
+        else if (line == "toobig") tooBig();
     }
 
     // The plugin has stopped answering: the channel is to be opened again.
