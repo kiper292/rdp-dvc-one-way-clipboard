@@ -17,6 +17,8 @@ static partial class Tests
         public int Picks;
         public bool Busy, Broken;               // no second dialog; every write throws
         public Exception Failure;               // what came out of Run
+        // While Open is reset, a write waits in it and says so in Waiting.
+        public readonly ManualResetEventSlim Open = new ManualResetEventSlim(true), Waiting = new ManualResetEventSlim();
         long now;
         readonly Thread thread;
 
@@ -33,6 +35,11 @@ static partial class Tests
                 message =>
                 {
                     if (Broken) throw new IOException("the channel is gone");
+                    if (!Open.IsSet)
+                    {
+                        Waiting.Set();
+                        Open.Wait(2000);
+                    }
                     Written.Add(message);
                 },
                 () => Interlocked.Read(ref now));
@@ -220,10 +227,13 @@ static partial class Tests
             Check("window: an acknowledgement of more than was sent is ignored", s.Quiet());
             s.Say("ack\t131072");
             Check("window: it moves by what is acknowledged", s.Drain() == 131072);
-            s.Say("ack\t0");
-            Check("window: it does not move back", s.Quiet());
+            // The window has to be open for the older one to show: it comes while a block is being written.
+            s.Open.Reset();
             s.Say("ack\t262144");
-            Check("window: and on", s.Drain() == 131072);
+            bool held = s.Waiting.Wait(2000);
+            s.Say("ack\t0");
+            s.Open.Set();
+            Check("window: it does not move back", held && s.Drain() == 131072);
         }
     }
 
