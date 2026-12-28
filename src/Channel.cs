@@ -1,4 +1,4 @@
-// The receiver's end of the RDP dynamic virtual channel, after the file-handle mode of Microsoft's
+// The receiver's end of an RDP dynamic virtual channel, after the file-handle mode of Microsoft's
 // Simple server sample.
 using System;
 using System.Collections.Generic;
@@ -6,6 +6,52 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+
+// Opens a channel to the plugin, in the file-handle mode that ChannelIo works on.
+static class RdpChannel
+{
+    const uint CurrentSession = 0xFFFFFFFF, Dynamic = 1;
+    const int FileHandleClass = 1;
+
+    [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
+    static extern IntPtr WTSVirtualChannelOpenEx(uint session, string name, uint flags);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSVirtualChannelQuery(IntPtr channel, int what, out IntPtr buffer, out int size);
+
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr memory);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSVirtualChannelClose(IntPtr channel);
+
+    // Zero if there is no RDP connection or no plugin on the other side. The file handle belongs to the
+    // channel and is closed with it.
+    public static IntPtr Open(string name, out IntPtr handle)
+    {
+        handle = IntPtr.Zero;
+        IntPtr channel = WTSVirtualChannelOpenEx(CurrentSession, name, Dynamic);
+        if (channel == IntPtr.Zero) return IntPtr.Zero;
+        handle = FileHandle(channel);
+        if (handle != IntPtr.Zero) return channel;
+        Close(channel);
+        return IntPtr.Zero;
+    }
+
+    public static void Close(IntPtr channel)
+    {
+        WTSVirtualChannelClose(channel);
+    }
+
+    static IntPtr FileHandle(IntPtr channel)
+    {
+        IntPtr buffer;
+        int size;
+        if (!WTSVirtualChannelQuery(channel, FileHandleClass, out buffer, out size)) return IntPtr.Zero;
+        try { return size == IntPtr.Size ? Marshal.ReadIntPtr(buffer) : IntPtr.Zero; }
+        finally { WTSFreeMemory(buffer); }
+    }
+}
 
 // Overlapped reads and writes on the file handle of one open channel. It does not close the handle.
 // A thread of its own reads until the channel fails or this is disposed. Write and Dispose belong to
@@ -29,7 +75,7 @@ class ChannelIo : IDisposable
     static extern bool CancelIoEx(IntPtr file, IntPtr overlapped);
 
     readonly IntPtr handle;
-    readonly Action<string> received;
+    readonly Action<byte[]> received;
     readonly WaitHandle stop;
     readonly ManualResetEvent closing = new ManualResetEvent(false);
     readonly ManualResetEvent readDone = new ManualResetEvent(false);
@@ -39,7 +85,7 @@ class ChannelIo : IDisposable
     bool disposed;
 
     // received is called on the reading thread. Setting stop ends any wait.
-    public ChannelIo(IntPtr handle, Action<string> received, WaitHandle stop)
+    public ChannelIo(IntPtr handle, Action<byte[]> received, WaitHandle stop)
     {
         this.handle = handle;
         this.received = received;
@@ -95,7 +141,7 @@ class ChannelIo : IDisposable
                 message.Write(part, Header, count - Header);
                 if ((flags & Last) == 0) continue;
                 started = false;
-                received(Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length));
+                received(message.ToArray());
             }
         }
         catch (Exception) { }
@@ -146,20 +192,6 @@ class ChannelIo : IDisposable
 class ChannelThread
 {
     const int Round = 200, ReopenAfter = 5000, StopLimit = 2000;
-    const uint CurrentSession = 0xFFFFFFFF, Dynamic = 1;
-    const int FileHandleClass = 1;
-
-    [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Ansi)]
-    static extern IntPtr WTSVirtualChannelOpenEx(uint session, string name, uint flags);
-
-    [DllImport("wtsapi32.dll", SetLastError = true)]
-    static extern bool WTSVirtualChannelQuery(IntPtr channel, int what, out IntPtr buffer, out int size);
-
-    [DllImport("wtsapi32.dll")]
-    static extern void WTSFreeMemory(IntPtr memory);
-
-    [DllImport("wtsapi32.dll", SetLastError = true)]
-    static extern bool WTSVirtualChannelClose(IntPtr channel);
 
     readonly Protocol protocol;
     readonly Func<long> clock;
@@ -199,17 +231,16 @@ class ChannelThread
     // Opens a channel and serves it until it breaks, the plugin stops answering or we are stopped.
     void Session()
     {
-        IntPtr channel = WTSVirtualChannelOpenEx(CurrentSession, "rdp-clip", Dynamic);
+        IntPtr handle;
+        IntPtr channel = RdpChannel.Open("rdp-clip", out handle);
         if (channel == IntPtr.Zero) return;     // no RDP connection, or no plugin on the other side
         try
         {
-            IntPtr handle = FileHandle(channel);
-            if (handle == IntPtr.Zero) return;
-
             // Before the reader starts, so that no reply can come before it. The reader of the
             // channel before has ended, so none of its lines can come after it.
             IList<string> lines = protocol.Opened(clock());
-            using (var io = new ChannelIo(handle, line => protocol.Received(line, clock()), stop))
+            using (var io = new ChannelIo(handle,
+                message => protocol.Received(Encoding.UTF8.GetString(message), clock()), stop))
             {
                 // Not open any more before the wait for the reader that disposing is.
                 try
@@ -228,17 +259,7 @@ class ChannelThread
         }
         finally
         {
-            WTSVirtualChannelClose(channel);
+            RdpChannel.Close(channel);
         }
-    }
-
-    // The handle belongs to the channel and is closed with it.
-    static IntPtr FileHandle(IntPtr channel)
-    {
-        IntPtr buffer;
-        int size;
-        if (!WTSVirtualChannelQuery(channel, FileHandleClass, out buffer, out size)) return IntPtr.Zero;
-        try { return size == IntPtr.Size ? Marshal.ReadIntPtr(buffer) : IntPtr.Zero; }
-        finally { WTSFreeMemory(buffer); }
     }
 }

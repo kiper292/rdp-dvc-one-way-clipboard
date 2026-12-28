@@ -37,7 +37,7 @@ static partial class Tests
             Handle = CreateNamedPipe(@"\\.\pipe\" + name, 3 | 0x40000000, 4 | 2, 1, 64, 4096, 0, IntPtr.Zero);
             Peer = new NamedPipeClientStream(".", name, PipeDirection.InOut);
             Peer.Connect(1000);
-            Io = new ChannelIo(Handle, Lines.Add, Stop);
+            Io = new ChannelIo(Handle, message => Lines.Add(Encoding.UTF8.GetString(message)), Stop);
         }
 
         // One part as the channel delivers it: length, flags, data.
