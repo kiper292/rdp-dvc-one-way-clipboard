@@ -37,8 +37,9 @@ namespace ClipPlugin
     }
 
     // One per open file channel, which is one download. The callbacks only note what came; a thread
-    // of its own does the download and all the writing. It starts with the pick: a channel that never
-    // asks for files costs no thread of the process that serves text.
+    // of its own does the download, and it and the one that answers beats do the writing. The download
+    // starts with the pick: a channel that never asks for files costs no thread of the process that
+    // serves text.
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     public class FileCallback : IWTSVirtualChannelCallback
     {
@@ -46,12 +47,14 @@ namespace ClipPlugin
 
         readonly IWTSVirtualChannel channel;
         readonly Outgoing outgoing;
+        readonly Action<Exception> failed;
         readonly Thread download;
         int started;                            // 1 once the download's thread is
 
         internal FileCallback(IWTSVirtualChannel channel, Stopwatch clock, Action<Exception> failed)
         {
             this.channel = channel;
+            this.failed = failed;
             Action close = null;                // of the dialog, if one was opened
             outgoing = new Outgoing(picked => Picker.TryPick(picked, out close), Write,
                 () => clock.ElapsedMilliseconds, failed);
@@ -77,7 +80,11 @@ namespace ClipPlugin
                 Marshal.Copy(buffer, data, 0, data.Length);
                 string line = Encoding.UTF8.GetString(data);
                 outgoing.Received(line);
-                if (line == "pick" && Interlocked.Exchange(ref started, 1) == 0) download.Start();
+                if (line == "pick" && Interlocked.Exchange(ref started, 1) == 0)
+                {
+                    try { download.Start(); }
+                    catch (Exception e) { failed(e); }
+                }
                 return Com.Ok;
             }
             catch (Exception) { return Com.Fail; }
@@ -114,8 +121,8 @@ namespace ClipPlugin
         static int open;                        // 1 while there is a dialog
 
         // False if a dialog is already open. Else picked is called once, on the dialog's thread, with
-        // null if it was cancelled. close ends this dialog, also one that is still coming up, and
-        // does nothing once it has ended.
+        // null if it was cancelled and nothing if it could not be shown. close ends this dialog, also one
+        // that is still coming up, and does nothing once it has ended.
         public static bool TryPick(Action<string[]> picked, out Action close)
         {
             close = () => { };
@@ -127,12 +134,21 @@ namespace ClipPlugin
                 {
                     try
                     {
-                        string[] paths = null;
-                        try { paths = Ask(unwanted); }
-                        // The type and the stack only go to the log: no path.
-                        catch (Exception e) { Failed(e); }
-                        finally { Interlocked.Exchange(ref open, 0); }     // before the answer goes out
-                        picked(paths);
+                        try
+                        {
+                            string[] paths = null;
+                            try { paths = Ask(unwanted); }
+                            // The type and the stack only go to the log: no path.
+                            catch (Exception e)
+                            {
+                                paths = new string[0];
+                                Failed(e);
+                            }
+                            finally { Interlocked.Exchange(ref open, 0); }     // before the answer goes out
+                            picked(paths);
+                        }
+                        // Or each dialog leaves this thread's WinForms context and a handle behind.
+                        finally { Application.ExitThread(); }
                     }
                     catch (Exception e) { Failed(e); }
                 }) { IsBackground = true };

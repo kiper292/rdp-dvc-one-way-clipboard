@@ -110,6 +110,9 @@ static partial class Tests
             ThreeFiles(Sub(folder, "three"), Sub(folder, "three-to"));
             TakenNames(Sub(folder, "taken"), Sub(folder, "taken-other"), Sub(folder, "taken-to"));
             BadNames(Sub(folder, "bad"));
+            ImpossibleNames(Sub(folder, "impossible"));
+            LongFinalName(Sub(folder, "long"));
+            NoDialogThere();
             BrokenFiles(Sub(folder, "broken"));
             Pausing(Sub(folder, "pause"), Sub(folder, "pause-to"));
             Cancelling(Sub(folder, "cancel"), Sub(folder, "cancel-to"));
@@ -190,6 +193,65 @@ static partial class Tests
             Check("bad names: counted as failed", p.State == DownloadState.Done && p.Failed.SequenceEqual(names)
                 && p.FilesDone == names.Length && p.BytesDone == p.Bytes);
             Check("bad names: nothing is written", Names(to).Length == 0 && Names(parent).SequenceEqual(new[] { "to" }));
+        }
+    }
+
+    // Three files, the middle one with a name that cannot be had here: the others arrive.
+    static void ImpossibleNames(string parent)
+    {
+        foreach (string bad in new[] { new string('x', 250) + ".bin", "COM\u00b9.txt", "COM\u00b2", "com\u00b3.a",
+            "LPT\u00b9", "lpt\u00b2.txt", "LPT\u00b3", "CONIN$", "conout$.txt" })
+        {
+            string to = Sub(parent, Guid.NewGuid().ToString("N"));
+            string name = bad.Length > 20 ? "too long for the folder" : bad;
+            using (Incoming incoming = Receiving(to, 3, 30))
+            {
+                foreach (string file in new[] { "first.bin", bad, "third.bin" })
+                {
+                    Line(incoming, "file\t10\t0\t" + file);
+                    Bytes(incoming, 10);
+                    Line(incoming, "end");
+                }
+                Line(incoming, "done");
+                DownloadProgress p = incoming.Progress;
+                Check("name " + name + ": only that file fails", p.State == DownloadState.Done
+                    && p.Failed.SequenceEqual(new[] { bad }) && p.FilesDone == 3 && p.BytesDone == 30);
+                Check("name " + name + ": the others arrive, no part", Names(to).SequenceEqual(new[] { "first.bin", "third.bin" }));
+            }
+        }
+    }
+
+    // The part fits into the folder, the free name does not: it has " (100)" and the part only ".part".
+    static void LongFinalName(string to)
+    {
+        string stem = new string('y', 259 - to.Length - 1 - ".bin.part".Length);
+        File.WriteAllText(Path.Combine(to, stem + ".bin"), "");
+        for (int i = 2; i < 100; i++) File.WriteAllText(Path.Combine(to, stem + " (" + i + ").bin"), "");
+        using (Incoming incoming = Receiving(to, 2, 20))
+        {
+            foreach (string file in new[] { stem + ".bin", "after.bin" })
+            {
+                Line(incoming, "file\t10\t0\t" + file);
+                Bytes(incoming, 10);
+                Line(incoming, "end");
+            }
+            Line(incoming, "done");
+            DownloadProgress p = incoming.Progress;
+            Check("name too long for the move: only that file fails", p.State == DownloadState.Done
+                && p.Failed.SequenceEqual(new[] { stem + ".bin" }) && File.Exists(Path.Combine(to, "after.bin"))
+                && !Names(to).Any(n => n.EndsWith(".part", StringComparison.Ordinal)));
+        }
+    }
+
+    static void NoDialogThere()
+    {
+        using (var incoming = new Incoming(() => 0))
+        {
+            incoming.Opened(0);
+            Line(incoming, "error");
+            incoming.Cancel();
+            Check("end: the dialog could not be shown", incoming.Progress.State == DownloadState.NoDialog
+                && incoming.Over && incoming.Tick(0).Count == 0);
         }
     }
 

@@ -43,6 +43,7 @@ static partial class Tests
         Check("status: not set", Status.Copy(LastCopy.Failed, at) == "last copy could not be set (14:32:07)");
 
         MessageTests();
+        DownloadItemTests();
         IconTests();
 
         // The tests use the user's clipboard: its text goes back, whatever happens.
@@ -70,7 +71,9 @@ static partial class Tests
             == "The main PC does not offer files. Update clip-plugin.exe there and connect again.");
         Check("message: lost", Message(DownloadState.Lost)
             == "The connection to the main PC was lost. Finished files were kept.");
-        Check("message: disk", Message(DownloadState.DiskError, "Disk full.") == "The files could not be saved: Disk full.");
+        Check("message: disk", Message(DownloadState.DiskError, "Disk full.") == "The files could not be saved: Disk full.\nFinished files were kept.");
+        Check("message: no dialog", Message(DownloadState.NoDialog)
+            == "The file window could not be shown on the main PC.");
         Check("message: failed files", Message(DownloadState.Done, null, "a.txt", "b.txt")
             == "These files could not be copied:\na.txt\nb.txt");
         string[] names = Enumerable.Range(1, 13).Select(i => "f" + i).ToArray();
@@ -78,6 +81,21 @@ static partial class Tests
             == "These files could not be copied:\n" + string.Join("\n", names.Take(10)));
         Check("message: at most ten names", Message(DownloadState.Done, null, names)
             == "These files could not be copied:\n" + string.Join("\n", names.Take(10)) + "\nand 3 more");
+    }
+
+    static void DownloadItemTests()
+    {
+        foreach (bool connected in new[] { false, true })
+        {
+            string where = connected ? "connected" : "not connected";
+            bool enabled;
+            string text = Status.Download(connected, false, false, out enabled);
+            Check("item " + where + ": download", text == "Download file\u2026" && enabled == connected);
+            text = Status.Download(connected, true, true, out enabled);
+            Check("item " + where + ": cancel a running one", text == "Cancel download" && enabled);
+            text = Status.Download(connected, true, false, out enabled);
+            Check("item " + where + ": greyed at the end message", text == "Download file\u2026" && !enabled);
+        }
     }
 
     static void IconTests()

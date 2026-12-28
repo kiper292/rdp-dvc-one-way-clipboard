@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 static class Messages
 {
@@ -16,10 +17,12 @@ static class Messages
         switch (p.State)
         {
             case DownloadState.Busy: return "A file window is already open on the main PC.";
+            case DownloadState.NoDialog: return "The file window could not be shown on the main PC.";
             case DownloadState.NoChannel:
                 return "The main PC does not offer files. Update clip-plugin.exe there and connect again.";
             case DownloadState.Lost: return "The connection to the main PC was lost. Finished files were kept.";
-            case DownloadState.DiskError: return "The files could not be saved: " + p.Error;
+            case DownloadState.DiskError:
+                return "The files could not be saved: " + p.Error + "\nFinished files were kept.";
             case DownloadState.Done:
                 IList<string> failed = p.Failed;
                 if (failed.Count == 0) return null;
@@ -42,15 +45,32 @@ class DownloadUi : IDisposable
     bool noDialog;                  // it failed: the download goes on without
     string folder;
     bool inTick;
+    bool choosing, unwanted;        // the folder dialog is up; it was cancelled from the menu
     Action exit;                    // to run once no dialog of ours is open
 
     public DownloadUi(Func<long> clock)
     {
         this.clock = clock;
         timer.Tick += (s, e) => Tick();
+        SystemEvents.SessionEnded += OnSessionEnded;
     }
 
+    // Until the end has been told.
     public bool Busy { get { return download != null; } }
+
+    // There is something to cancel.
+    public bool Running { get { return download != null && !download.Incoming.Over; } }
+
+    // Stops a running download and closes its progress or folder dialog.
+    public void Cancel()
+    {
+        if (!Running) return;
+        download.Incoming.Cancel();
+        CloseProgress();
+        if (!choosing) return;
+        unwanted = true;
+        CloseDialogs();
+    }
 
     public void Begin()
     {
@@ -78,9 +98,21 @@ class DownloadUi : IDisposable
 
     public void Dispose()
     {
+        SystemEvents.SessionEnded -= OnSessionEnded;    // a static event keeps what subscribes
         timer.Dispose();
         CloseProgress();
         if (download != null) download.Stop();
+    }
+
+    // Signing off or shutting down ends the process without Dispose: no unfinished file is to stay.
+    void OnSessionEnded(object sender, SessionEndedEventArgs e)
+    {
+        try
+        {
+            Download running = download;
+            if (running != null) running.Stop();
+        }
+        catch (Exception) { }
     }
 
     void Tick()
@@ -88,12 +120,14 @@ class DownloadUi : IDisposable
         if (inTick)
         {
             // Again each time: a dialog may have had one of its own on top.
-            if (exit != null) CloseDialogs();
+            if (exit != null || unwanted) CloseDialogs();
             return;
         }
         if (download == null || exit != null) return;
         inTick = true;
         try { Step(); }
+        // Nothing of a download may end the program: the next tick goes on.
+        catch (Exception) { }
         finally { inTick = false; }
         if (exit != null) exit();
     }
@@ -111,14 +145,20 @@ class DownloadUi : IDisposable
     {
         try
         {
-            using (Form owner = Owner()) folder = FolderPicker.Show(owner, files);
+            using (Form owner = Owner())
+            {
+                choosing = true;
+                folder = FolderPicker.Show(owner, files);
+            }
         }
         catch (Exception e)
         {
             download.Incoming.Cancel();
+            choosing = unwanted = false;        // the message is not to be closed
             Tell("No folder could be chosen: " + e.Message);
             return;
         }
+        finally { choosing = unwanted = false; }
         if (folder == null) download.Incoming.Cancel();
         else download.Incoming.Start(folder);
     }
@@ -150,10 +190,17 @@ class DownloadUi : IDisposable
     {
         CloseProgress();
         download.Stop();        // its thread may still be deleting the unfinished file
-        string text = Messages.For(p);
-        if (text != null && exit == null) Tell(text);
-        download = null;
-        timer.Stop();
+        try
+        {
+            string text = Messages.For(p);
+            if (text != null && exit == null) Tell(text);
+        }
+        // Also if it cannot be shown: else no other download could start.
+        finally
+        {
+            download = null;
+            timer.Stop();
+        }
     }
 
     void CloseProgress()

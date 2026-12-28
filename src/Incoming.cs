@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 
 // Those after Receiving end a download and never change.
-enum DownloadState { Asking, Picked, Receiving, Done, Nothing, Busy, Cancelled, NoChannel, Lost, DiskError }
+enum DownloadState { Asking, Picked, Receiving, Done, Nothing, Busy, Cancelled, NoChannel, Lost, DiskError, NoDialog }
 
 class DownloadProgress
 {
@@ -218,6 +218,7 @@ class Incoming : IDisposable
             }
             else if (fields[0] == "none") state = DownloadState.Nothing;
             else if (fields[0] == "busy") state = DownloadState.Busy;
+            else if (fields[0] == "error") state = DownloadState.NoDialog;
         }
     }
 
@@ -243,7 +244,10 @@ class Incoming : IDisposable
         Next(next, sized ? n : 0);
         if (!long.TryParse(ticks, NumberStyles.Integer, CultureInfo.InvariantCulture, out time)) time = -1;
         if (!sized || !Usable(next) || Over) return;
+        // A name that cannot be had here leaves no file: this one has failed when its end comes.
         try { Create(); }
+        catch (PathTooLongException) { }
+        catch (NotSupportedException) { }
         catch (Exception e) { DiskFailed(e); }
     }
 
@@ -252,7 +256,8 @@ class Incoming : IDisposable
     {
         return name.TrimEnd(' ', '.').Length > 0 && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
             // Windows takes these for devices, whatever follows a dot.
-            && !Regex.IsMatch(name, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) *(\.|$)",
+            // The \u escapes are the raised 1, 2 and 3.
+            && !Regex.IsMatch(name, @"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9\u00b9\u00b2\u00b3]) *(\.|$)",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
@@ -325,6 +330,17 @@ class Incoming : IDisposable
             SetTime();
             if (!Move()) return;
         }
+        // The free name can be longer than that of the part was.
+        catch (PathTooLongException)
+        {
+            Fail();
+            return;
+        }
+        catch (NotSupportedException)
+        {
+            Fail();
+            return;
+        }
         catch (Exception e)
         {
             DiskFailed(e);
@@ -359,6 +375,9 @@ class Incoming : IDisposable
                 File.Move(part, target);        // never replaces
                 return true;
             }
+            // Trying again does not make them shorter.
+            catch (PathTooLongException) { throw; }
+            catch (NotSupportedException) { throw; }
             catch (Exception)
             {
                 if (Taken(target)) continue;    // it came in between

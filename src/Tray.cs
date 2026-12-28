@@ -14,6 +14,13 @@ static class Status
 {
     public static string Connection(bool connected) { return connected ? "connected" : "not connected"; }
 
+    // The text of the download item, and whether it can be pressed. busy: until the end has been told.
+    public static string Download(bool connected, bool busy, bool running, out bool enabled)
+    {
+        enabled = running || (connected && !busy);
+        return running ? "Cancel download" : "Download file\u2026";
+    }
+
     public static string Copy(LastCopy last, DateTime at)
     {
         string time = at.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
@@ -45,7 +52,8 @@ class Tray : ApplicationContext
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly ToolStripMenuItem connection = new ToolStripMenuItem { Enabled = false };
     readonly ToolStripMenuItem copy = new ToolStripMenuItem { Enabled = false };
-    readonly ToolStripMenuItem download = new ToolStripMenuItem("Download file\u2026");
+    readonly ToolStripMenuItem download = new ToolStripMenuItem();
+    bool cancels;                               // what the item reads is what it does
     readonly DownloadUi downloads;
     readonly NotifyIcon icon = new NotifyIcon();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 500 };
@@ -60,7 +68,11 @@ class Tray : ApplicationContext
         menu.Items.Add(connection);
         menu.Items.Add(copy);
         menu.Items.Add(new ToolStripSeparator());
-        download.Click += (s, e) => downloads.Begin();
+        download.Click += (s, e) =>
+        {
+            if (cancels) downloads.Cancel();
+            else downloads.Begin();
+        };
         menu.Items.Add(download);
         menu.Items.Add("Exit", null, (s, e) => downloads.Exit(ExitThread));
 
@@ -127,7 +139,10 @@ class Tray : ApplicationContext
     {
         connection.Text = Status.Connection(connected());
         copy.Text = Status.Copy(last, lastAt);
-        download.Enabled = connected() && !downloads.Busy;
+        bool enabled;
+        cancels = downloads.Running;
+        download.Text = Status.Download(connected(), downloads.Busy, cancels, out enabled);
+        download.Enabled = enabled;
         menu.PerformLayout();
     }
 

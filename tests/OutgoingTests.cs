@@ -146,6 +146,9 @@ static partial class Tests
             Unreadable(folder);
             Stops(folder);
             Silence(folder);
+            NoDialog();
+            Blocked(folder);
+            Beats();
         }
         finally { Directory.Delete(folder, true); }
     }
@@ -191,6 +194,116 @@ static partial class Tests
             Within(1000, () => s.Picks == 1);
             s.Say("cancel");
             Check("send: cancel while the dialog is open", s.Returned() && s.Quiet());
+        }
+    }
+
+    static void NoDialog()
+    {
+        using (var s = new Sending())
+        {
+            s.Say("pick");
+            Within(1000, () => s.Picked != null);
+            s.Picked(new string[0]);
+            Check("send: a dialog that failed is no cancel", s.Next() == "error" && s.Returned() && s.Quiet());
+        }
+    }
+
+    // A file whose reads wait, as on a drive that sleeps.
+    class SlowFile : FileStream
+    {
+        readonly Action wait;
+
+        public SlowFile(string path, Action wait) : base(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+        {
+            this.wait = wait;
+        }
+
+        public override int Read(byte[] array, int offset, int count)
+        {
+            wait();
+            return base.Read(array, offset, count);
+        }
+    }
+
+    // The disk may take longer than the receiver waits for an answer.
+    static void Blocked(string folder)
+    {
+        string slow = Make(folder, "slow.bin", 100000);
+        foreach (bool reading in new[] { false, true })
+            foreach (string then in new[] { "release", "cancel", "close" })
+                using (var reached = new ManualResetEventSlim())
+                using (var release = new ManualResetEventSlim())
+                using (var s = new Sending())
+                {
+                    string name = "blocked " + (reading ? "read" : "open") + ", " + then + ": ";
+                    Action wait = () =>
+                    {
+                        reached.Set();
+                        release.Wait(20000);
+                    };
+                    s.Outgoing.Open = path =>
+                    {
+                        if (reading) return new SlowFile(path, wait);
+                        wait();
+                        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    };
+                    s.Offer(slow);
+                    bool there = reached.Wait(2000);
+                    if (reading) s.Next();          // the line "file"
+                    s.Say("beat");
+                    Check(name + "a beat is answered", there && s.Next() == "beat");
+                    if (then == "cancel") s.Say("cancel");
+                    if (then == "close") s.Outgoing.Close();
+                    Check(name + "Run waits for the disk", !s.Returned(200));
+                    release.Set();
+                    if (then != "release")
+                    {
+                        Check(name + "Run ends", s.Returned() && Free(slow));
+                        continue;
+                    }
+                    var got = new MemoryStream();
+                    bool small = true;
+                    Check(name + "the file arrives whole", (reading || s.Next() == FileLine(slow, 100000))
+                        && s.Data(got, ref small) == "end" && got.ToArray().SequenceEqual(File.ReadAllBytes(slow))
+                        && s.Next() == "done" && s.Returned());
+                    s.Say("beat");
+                    Check(name + "no answer after the end of Run", s.Quiet());
+                }
+    }
+
+    static void Beats()
+    {
+        using (var s = new Sending())
+        {
+            s.Say("pick");
+            Within(1000, () => s.Picks == 1);
+            s.Open.Reset();             // the channel takes nothing for a moment
+            var spent = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 1000; i++) s.Say("beat");
+            Check("beats: a write that waits holds up no Received", spent.ElapsedMilliseconds < 1000);
+            s.Open.Set();
+            int answers = 0;
+            bool only = true;
+            for (byte[] message; s.Written.TryTake(out message, 500); answers++) only &= FileFrame.Text(message) == "beat";
+            Check("beats: 1000 at once give few answers and no error",
+                only && answers >= 1 && answers <= 3 && s.Failed.Count == 0 && !s.Returned(100));
+        }
+        using (var s = new Sending())
+        {
+            s.Say("pick");
+            Within(1000, () => s.Picks == 1);
+            s.Broken = true;
+            s.Say("beat");
+            Check("beats: an answer that cannot be written ends Run", s.Returned() && s.Failure == null && s.Failed.Count == 0);
+        }
+        using (var s = new Sending())
+        {
+            s.Say("pick");
+            Within(1000, () => s.Picks == 1);
+            s.Say("cancel");
+            bool ended = s.Returned();
+            s.Say("beat");
+            Check("beats: none is answered after a cancel", ended && s.Quiet());
         }
     }
 

@@ -16,12 +16,13 @@ static class FolderPicker
             Type.GetTypeFromCLSID(new Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")));
         try
         {
+            // Windows remembers the last folder under this; Downloads is for the first time. It comes
+            // first: what it brings back must not undo what is set after it.
+            Guid client = new Guid("6d0f3c52-9a41-4f0e-9a57-2c1b8a7e44d3");
+            dialog.SetClientGuid(ref client);
             uint options;
             dialog.GetOptions(out options);
             dialog.SetOptions(options | PickFolders | FileSystemOnly);
-            // Windows remembers the last folder under this; Downloads is for the first time.
-            Guid client = new Guid("6d0f3c52-9a41-4f0e-9a57-2c1b8a7e44d3");
-            dialog.SetClientGuid(ref client);
             SetDefault(dialog);
             dialog.SetTitle("Choose where to save " + files + " file(s)");
             dialog.SetOkButtonLabel("Save here");
