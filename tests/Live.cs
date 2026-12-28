@@ -1,5 +1,5 @@
 // Plays mstsc on this PC against the real clip-plugin.exe. Run bin\live.exe after build.ps1; it takes
-// about a minute and a half and unregisters the plugin again; only Windows' own note of the dialog's last
+// about a minute and a quarter and unregisters the plugin again; only Windows' own note of the dialog's last
 // folder stays in the registry. It uses the clipboard: copy nothing
 // while it runs. The clipboard's text is put back; anything else that was on it is lost. The plugin's
 // Open dialog appears a few times and is worked by the test: leave it alone.
