@@ -100,17 +100,17 @@ The same build also works on the main PC, so `bin\clip-plugin.exe` can be taken 
 - The same text copied twice within 2 seconds is sent once.
 - **Keep the clipboard redirection of mstsc off** (in mstsc: `Show Options`, `Local Resources`, clear
   `Clipboard`). Otherwise a received text comes back to the main PC and counts as a new copy. The 2 seconds
-  above stop this for a single copy only: two copies shortly after each other can still go back and forth
-  without end, on any connection. The same goes for every other program that brings the remote clipboard back
-  to the main PC, such as NoMachine with a clipboard in both directions, or Windows' clipboard sync across
-  devices.
+  above stop this only for a single copy that comes back in that time. A slower one, or two copies shortly
+  after each other, can go back and forth without end. The same goes for every other program that brings the
+  remote clipboard back to the main PC, such as NoMachine with a clipboard in both directions, or Windows'
+  clipboard sync across devices.
 - Do not start mstsc as administrator.
 - The channel needs a real RDP connection. On the remote PC's own console the icon stays grey.
 - While a receiver is connected, the main PC does not go to sleep by itself. The screen can still turn off.
 - If the icon stays grey in an RDP session, check that you registered the plugin and connected again
   afterwards. If the plugin fails to start, it writes the reason to `%LOCALAPPDATA%\clip-plugin.log` on the
-  main PC. If reading or sending a copy fails later, it writes there the time, the kind of error and the place
-  in the program, for the first such failure since it started.
+  main PC. The first unexpected error while it runs goes there too, without the copied text. A copy that is
+  lost with the connection, or skipped because another program holds the clipboard, leaves no trace there.
 
 ## Privacy
 
