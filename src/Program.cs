@@ -1,8 +1,8 @@
-// The remote PC side of the one-way clipboard: what arrives over the RDP channel goes on the clipboard.
+// clip-receiver.exe: a tray icon in the RDP session. What is copied on the main PC arrives over the RDP
+// channel and is put on the clipboard here.
 using System;
 using System.Diagnostics;
-using System.Drawing;
-using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 static class Program
@@ -11,30 +11,22 @@ static class Program
     [STAThread]
     static void Main()
     {
-        Application.EnableVisualStyles();
-        using (var window = new Form { Text = "clip-receiver", ClientSize = new Size(260, 60) })
+        bool first;
+        using (new Mutex(true, @"Local\rdp-clip-receiver", out first))
         {
-            var label = new Label { Text = "waiting", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
-            window.Controls.Add(label);
-            // Made now: the first text can arrive before the window is shown, and BeginInvoke needs it.
-            IntPtr handle = window.Handle;
+            if (!first) return;
+            Application.EnableVisualStyles();
 
-            // Called on the reading thread of the channel.
-            Action<string> apply = text => window.BeginInvoke((MethodInvoker)delegate
-            {
-                try
-                {
-                    Clipboard.SetText(text);
-                    label.Text = "applied " + text.Length + " characters";
-                }
-                // Another program holds the clipboard.
-                catch (ExternalException) { label.Text = "could not set the clipboard"; }
-            });
             Stopwatch watch = Stopwatch.StartNew();
-            var channel = new ChannelThread(new Protocol(apply, () => { }), () => watch.ElapsedMilliseconds);
-            channel.Start();
-            Application.Run(window);
-            channel.Stop();
+            Func<long> clock = () => watch.ElapsedMilliseconds;
+            ChannelThread channel = null;
+            using (var tray = new Tray(() => channel != null && channel.Connected))
+            {
+                channel = new ChannelThread(new Protocol(tray.Apply, tray.TooBig), clock);
+                channel.Start();
+                Application.Run(tray);
+                channel.Stop();
+            }
         }
     }
 }
