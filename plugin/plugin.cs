@@ -115,16 +115,98 @@ namespace ClipPlugin
         }
     }
 
+    // The open channels of all mstsc connections. Safe to call from any thread.
+    class Channels
+    {
+        const long SilentAfter = 60000;     // the receiver beats every 10 s
+
+        class Entry
+        {
+            public Action<string> Write;
+            public long Heard;
+        }
+
+        readonly Dictionary<object, Entry> open = new Dictionary<object, Entry>();     // also the lock
+
+        // Notes a sign of life. True if the channel was not in the list.
+        public bool Heard(object channel, Action<string> write, long now)
+        {
+            lock (open)
+            {
+                Entry entry;
+                if (open.TryGetValue(channel, out entry))
+                {
+                    entry.Heard = now;
+                    return false;
+                }
+                open.Add(channel, new Entry { Write = write, Heard = now });
+                return true;
+            }
+        }
+
+        public void Drop(object channel)
+        {
+            lock (open) open.Remove(channel);
+        }
+
+        public int Live(long now)
+        {
+            lock (open)
+            {
+                Prune(now);
+                return open.Count;
+            }
+        }
+
+        public void Broadcast(IList<string> lines, long now)
+        {
+            List<KeyValuePair<object, Entry>> live;
+            lock (open)
+            {
+                Prune(now);
+                live = new List<KeyValuePair<object, Entry>>(open);
+            }
+            // Not under the lock of the list: a write must not hold up the other callers.
+            foreach (KeyValuePair<object, Entry> channel in live)
+            {
+                try
+                {
+                    // Whoever else writes to this channel locks it too, and so waits for the last line.
+                    lock (channel.Key)
+                        foreach (string line in lines) channel.Value.Write(line);
+                }
+                catch (Exception) { }
+            }
+        }
+
+        void Prune(long now)
+        {
+            var silent = new List<object>();
+            foreach (KeyValuePair<object, Entry> channel in open)
+                if (now - channel.Value.Heard >= SilentAfter) silent.Add(channel.Key);
+            foreach (object channel in silent) open.Remove(channel);
+        }
+    }
+
     // COM makes one of these for each mstsc.
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     public class Plugin : IWTSPlugin, IWTSListenerCallback
     {
+        readonly Channels channels;
+        readonly Stopwatch clock;
+
+        internal Plugin(Channels channels, Stopwatch clock)
+        {
+            this.channels = channels;
+            this.clock = clock;
+        }
+
         public int Initialize(IWTSVirtualChannelManager manager)
         {
             try
             {
                 IWTSListener listener;
-                return manager.CreateListener("rdp-clip", 0, this, out listener);
+                return manager.CreateListener(Registration.ChannelName, 0, this, out listener);
             }
             catch (Exception) { return Com.Fail; }
         }
@@ -140,7 +222,7 @@ namespace ClipPlugin
             callback = null;
             try
             {
-                callback = new ChannelCallback(channel);
+                callback = new ChannelCallback(channel, channels, clock);
                 accept = true;
                 return Com.Ok;
             }
@@ -153,12 +235,16 @@ namespace ClipPlugin
     public class ChannelCallback : IWTSVirtualChannelCallback
     {
         readonly IWTSVirtualChannel channel;
+        readonly Channels channels;
+        readonly Stopwatch clock;
         readonly ReplyQueue replies = new ReplyQueue();
         const uint MessageLimit = 4000;         // in bytes; no line of the receiver is as long
 
-        public ChannelCallback(IWTSVirtualChannel channel)
+        internal ChannelCallback(IWTSVirtualChannel channel, Channels channels, Stopwatch clock)
         {
             this.channel = channel;
+            this.channels = channels;
+            this.clock = clock;
         }
 
         public int OnDataReceived(uint size, IntPtr buffer)
@@ -169,7 +255,11 @@ namespace ClipPlugin
                 byte[] data = new byte[size];
                 Marshal.Copy(buffer, data, 0, data.Length);
                 string line = Encoding.UTF8.GetString(data);
-                if (line == "beat") Reply("beat");
+                channels.Heard(this, Reply, clock.ElapsedMilliseconds);
+                if (line == "beat")
+                {
+                    lock (this) Reply("beat");      // not between the lines of a copy
+                }
                 // A fixed text of one full chunk, so that RDP has to split it. Sent here and not on
                 // Connected(): the channel does not exist yet at that point.
                 else if (line.StartsWith("hello", StringComparison.Ordinal))
@@ -179,7 +269,15 @@ namespace ClipPlugin
             catch (Exception) { return Com.Fail; }
         }
 
-        public int OnClose() { return Com.Ok; }
+        public int OnClose()
+        {
+            try
+            {
+                channels.Drop(this);
+                return Com.Ok;
+            }
+            catch (Exception) { return Com.Fail; }
+        }
 
         void Reply(string line)
         {
@@ -202,13 +300,22 @@ namespace ClipPlugin
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     public class Factory : IClassFactory
     {
+        readonly Channels channels;
+        readonly Stopwatch clock;
+
+        internal Factory(Channels channels, Stopwatch clock)
+        {
+            this.channels = channels;
+            this.clock = clock;
+        }
+
         public int CreateInstance(IntPtr outer, ref Guid iid, out IntPtr instance)
         {
             instance = IntPtr.Zero;
             try
             {
                 if (outer != IntPtr.Zero) return unchecked((int)0x80040110);    // CLASS_E_NOAGGREGATION
-                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin());
+                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, clock));
                 try { return Marshal.QueryInterface(unknown, ref iid, out instance); }
                 finally { Marshal.Release(unknown); }
             }
@@ -231,11 +338,32 @@ namespace ClipPlugin
         [DllImport("ole32.dll")] public static extern int CoRevokeClassObject(int cookie);
     }
 
+    // What makes mstsc load the plugin. The keys are below HKCU.
+    static class Registration
+    {
+        public const string ChannelName = "rdp-clip";
+        public const string Clsid = "{6F448C2D-7088-464F-9093-EC9CC01F9ADF}";
+        public const string AddInKey = @"Software\Microsoft\Terminal Server Client\Default\AddIns\RdpClip";
+        public const string ClsidKey = @"Software\Classes\CLSID\" + Clsid;
+
+        public static void Apply(RegistryKey root, string exe)
+        {
+            using (RegistryKey key = root.CreateSubKey(ClsidKey + @"\LocalServer32"))
+                key.SetValue(null, "\"" + exe + "\"");
+            using (RegistryKey key = root.CreateSubKey(AddInKey))
+                key.SetValue("Name", Clsid);
+        }
+
+        public static void Remove(RegistryKey root)
+        {
+            foreach (string key in new[] { AddInKey, ClsidKey })
+                root.DeleteSubKeyTree(key, false);
+        }
+    }
+
     static class Program
     {
-        const string Clsid = "{6F448C2D-7088-464F-9093-EC9CC01F9ADF}";
-        const string AddInKey = @"Software\Microsoft\Terminal Server Client\Default\AddIns\RdpClip";
-        const string ClsidKey = @"Software\Classes\CLSID\" + Clsid;
+        [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
 
         [MTAThread]
         static int Main(string[] args)
@@ -271,28 +399,25 @@ namespace ClipPlugin
 
         static int Register()
         {
-            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(ClsidKey + @"\LocalServer32"))
-                key.SetValue(null, "\"" + Assembly.GetExecutingAssembly().Location + "\"");
-            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AddInKey))
-                key.SetValue("Name", Clsid);
+            Registration.Apply(Registry.CurrentUser, Assembly.GetExecutingAssembly().Location);
             return 0;
         }
 
         static int Unregister()
         {
-            foreach (string key in new[] { AddInKey, ClsidKey })
-                Registry.CurrentUser.DeleteSubKeyTree(key, false);
+            Registration.Remove(Registry.CurrentUser);
             return 0;
         }
 
-        // Serves mstsc until there is none left.
+        // Serves mstsc until there is none left and no channel is open.
         static int Serve()
         {
             Stopwatch clock = Stopwatch.StartNew();
-            Guid clsid = new Guid(Clsid);
+            Guid clsid = new Guid(Registration.Clsid);
+            Channels channels = new Channels();
             int cookie;
             // local server, for many clients, suspended until resumed
-            Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(), 4, 1 | 4, out cookie));
+            Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, clock), 4, 1 | 4, out cookie));
             Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
 
             long look = 60000;                          // when to ask next whether we are still needed
@@ -301,12 +426,15 @@ namespace ClipPlugin
                 Thread.Sleep(200);
                 try
                 {
+                    // continuous, and with an open channel the system is required: no idle sleep
+                    SetThreadExecutionState(channels.Live(clock.ElapsedMilliseconds) > 0 ? 0x80000001u : 0x80000000u);
+
                     if (clock.ElapsedMilliseconds < look) continue;
                     look = clock.ElapsedMilliseconds + 5000;
-                    if (!Unused()) continue;
+                    if (!Unused(channels, clock.ElapsedMilliseconds)) continue;
                     // No new activation can arrive now; one that did just before shows in the second look.
                     Com.CoSuspendClassObjects();
-                    if (Unused()) break;
+                    if (Unused(channels, clock.ElapsedMilliseconds)) break;
                     Com.CoResumeClassObjects();
                 }
                 // A failed pass must not leave a registered plugin that no longer serves. Resuming
@@ -317,8 +445,9 @@ namespace ClipPlugin
             return 0;
         }
 
-        static bool Unused()
+        static bool Unused(Channels channels, long now)
         {
+            if (channels.Live(now) > 0) return false;
             Process[] found = Process.GetProcessesByName("mstsc");
             foreach (Process p in found) p.Dispose();
             return found.Length == 0;
