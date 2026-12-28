@@ -14,5 +14,7 @@ if ($LASTEXITCODE) { $failed = $true }
 if ($LASTEXITCODE) { $failed = $true }
 & $csc /nologo /warn:4 /target:exe /main:Tests "/out:$root\bin\tests.exe" $refs $library "$root\shared\*.cs" "$root\plugin\*.cs" $tests
 if ($LASTEXITCODE) { $failed = $true }
+& $csc /nologo /warn:4 /target:exe /platform:x64 /main:Live "/out:$root\bin\live.exe" $refs "$root\tests\Live.cs" "$root\plugin\*.cs" "$root\shared\*.cs"
+if ($LASTEXITCODE) { $failed = $true }
 if ($failed) { 'BUILD FAILED'; exit 1 }
 'build ok'
