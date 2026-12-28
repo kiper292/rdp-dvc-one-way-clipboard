@@ -160,20 +160,18 @@ namespace ClipPlugin
 
         public void Broadcast(IList<string> lines, long now)
         {
-            List<KeyValuePair<object, Entry>> live;
+            List<Entry> live;
             lock (open)
             {
                 Prune(now);
-                live = new List<KeyValuePair<object, Entry>>(open);
+                live = new List<Entry>(open.Values);
             }
             // Not under the lock of the list: a write must not hold up the other callers.
-            foreach (KeyValuePair<object, Entry> channel in live)
+            foreach (Entry channel in live)
             {
                 try
                 {
-                    // Whoever else writes to this channel locks it too, and so waits for the last line.
-                    lock (channel.Key)
-                        foreach (string line in lines) channel.Value.Write(line);
+                    foreach (string line in lines) channel.Write(line);
                 }
                 catch (Exception) { }
             }
@@ -193,11 +191,13 @@ namespace ClipPlugin
     public class Plugin : IWTSPlugin, IWTSListenerCallback
     {
         readonly Channels channels;
+        readonly ClipSender sender;
         readonly Stopwatch clock;
 
-        internal Plugin(Channels channels, Stopwatch clock)
+        internal Plugin(Channels channels, ClipSender sender, Stopwatch clock)
         {
             this.channels = channels;
+            this.sender = sender;
             this.clock = clock;
         }
 
@@ -222,7 +222,7 @@ namespace ClipPlugin
             callback = null;
             try
             {
-                callback = new ChannelCallback(channel, channels, clock);
+                callback = new ChannelCallback(channel, channels, sender, clock);
                 accept = true;
                 return Com.Ok;
             }
@@ -236,14 +236,16 @@ namespace ClipPlugin
     {
         readonly IWTSVirtualChannel channel;
         readonly Channels channels;
+        readonly ClipSender sender;
         readonly Stopwatch clock;
         readonly ReplyQueue replies = new ReplyQueue();
         const uint MessageLimit = 4000;         // in bytes; no line of the receiver is as long
 
-        internal ChannelCallback(IWTSVirtualChannel channel, Channels channels, Stopwatch clock)
+        internal ChannelCallback(IWTSVirtualChannel channel, Channels channels, ClipSender sender, Stopwatch clock)
         {
             this.channel = channel;
             this.channels = channels;
+            this.sender = sender;
             this.clock = clock;
         }
 
@@ -255,15 +257,9 @@ namespace ClipPlugin
                 byte[] data = new byte[size];
                 Marshal.Copy(buffer, data, 0, data.Length);
                 string line = Encoding.UTF8.GetString(data);
-                channels.Heard(this, Reply, clock.ElapsedMilliseconds);
-                if (line == "beat")
-                {
-                    lock (this) Reply("beat");      // not between the lines of a copy
-                }
-                // A fixed text of one full chunk, so that RDP has to split it. Sent here and not on
-                // Connected(): the channel does not exist yet at that point.
-                else if (line.StartsWith("hello", StringComparison.Ordinal))
-                    Reply("clip\t1\t1\t1\tSTART " + new string('x', 3480) + " END");
+                // A receiver that is new here may not have the last text: copied again, it is sent again.
+                if (channels.Heard(this, Reply, clock.ElapsedMilliseconds)) sender.Forget();
+                if (line == "beat") Reply("beat");
                 return Com.Ok;
             }
             catch (Exception) { return Com.Fail; }
@@ -301,11 +297,13 @@ namespace ClipPlugin
     public class Factory : IClassFactory
     {
         readonly Channels channels;
+        readonly ClipSender sender;
         readonly Stopwatch clock;
 
-        internal Factory(Channels channels, Stopwatch clock)
+        internal Factory(Channels channels, ClipSender sender, Stopwatch clock)
         {
             this.channels = channels;
+            this.sender = sender;
             this.clock = clock;
         }
 
@@ -315,7 +313,7 @@ namespace ClipPlugin
             try
             {
                 if (outer != IntPtr.Zero) return unchecked((int)0x80040110);    // CLASS_E_NOAGGREGATION
-                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, clock));
+                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, sender, clock));
                 try { return Marshal.QueryInterface(unknown, ref iid, out instance); }
                 finally { Marshal.Release(unknown); }
             }
@@ -415,11 +413,27 @@ namespace ClipPlugin
             Stopwatch clock = Stopwatch.StartNew();
             Guid clsid = new Guid(Registration.Clsid);
             Channels channels = new Channels();
-            int cookie;
-            // local server, for many clients, suspended until resumed
-            Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, clock), 4, 1 | 4, out cookie));
-            Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
+            ClipSender sender = new ClipSender();
+            // Before mstsc is served: a plugin that cannot watch must not look as if it worked.
+            using (new ClipboardWatcher(text =>
+            {
+                long now = clock.ElapsedMilliseconds;
+                channels.Broadcast(sender.Plan(text, now), now);
+            }))
+            {
+                int cookie;
+                // local server, for many clients, suspended until resumed
+                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, sender, clock), 4, 1 | 4, out cookie));
+                Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
+                WhileNeeded(channels, clock);
+                Com.CoRevokeClassObject(cookie);
+            }
+            return 0;
+        }
 
+        // Returns once no new activation can arrive.
+        static void WhileNeeded(Channels channels, Stopwatch clock)
+        {
             long look = 60000;                          // when to ask next whether we are still needed
             while (true)
             {
@@ -441,8 +455,6 @@ namespace ClipPlugin
                 // does no harm if nothing was suspended.
                 catch (Exception) { Com.CoResumeClassObjects(); }
             }
-            Com.CoRevokeClassObject(cookie);
-            return 0;
         }
 
         static bool Unused(Channels channels, long now)

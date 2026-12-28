@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Threading;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using ClipPlugin;
 using Microsoft.Win32;
 
@@ -44,10 +45,13 @@ static partial class Tests
         channels.Drop(one); channels.Drop(two); channels.Drop(two);
         Check("channels: dropped", channels.Live(60002) == 0);
 
-        // A reply of the channel itself takes the same lock, so that it stays out of a copy's lines.
-        var held = new List<bool>();
-        channels.Heard(one, l => held.Add(Monitor.IsEntered(one)), 60002);
-        channels.Broadcast(new[] { "x", "y" }, 60002);
-        Check("channels: held while its lines go", held.Count == 2 && held[0] && held[1]);
+        var sender = new ClipSender();
+        var callback = new ChannelCallback(null, channels, sender, Stopwatch.StartNew());
+        sender.Plan("t", 0);
+        IntPtr data = Marshal.StringToHGlobalAnsi("hello\t1");
+        try { callback.OnDataReceived(7, data); }
+        finally { Marshal.FreeHGlobal(data); }
+        Check("channel: a new one gets a repeated text again", sender.Plan("t", 1).Count == 1);
+        callback.OnClose();
     }
 }
