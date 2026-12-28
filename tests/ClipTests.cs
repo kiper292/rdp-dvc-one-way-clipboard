@@ -18,7 +18,9 @@ static partial class Tests
         foreach (string s in new[] { "plain", "a\tb\t\tc", "1\r\n2\n3\r\n", "\u0436\u20ac",
             new string('x', 3500), new string('x', 3501),
             new string('x', 3497) + "\uD83D\uDE00",         // the pair lies across the border
-            new string('\u20ac', 4000) })
+            new string('\u20ac', 4000),
+            new string('\u0436', 5000),                     // Cyrillic
+            string.Concat(Enumerable.Repeat("\uD83D\uDE00", 3000)) })
         {
             IList<string> lines = ClipFrame.Chunks(7, s);
             Check("clip: the same text comes out, length " + s.Length, Joined(lines) == s);
@@ -50,7 +52,13 @@ static partial class Tests
         Check("clip: a new copy replaces an unfinished one, even with the same id",
             r.Add(other[0]) == null && r.Add(other[1]) == null && r.Add(other[2]) == new string('z', 8000));
         r.Add(three[0]);
-        Check("clip: a gap drops the copy", r.Add(three[2]) == null && r.Add(three[1]) == null);
+        Check("clip: a gap drops the copy", r.Add(three[2]) == null && r.Add(three[1]) == null && r.Add(three[2]) == null);
+        r.Add(three[0]);
+        Check("clip: a chunk with another id drops the copy",
+            r.Add(ClipFrame.Chunks(2, new string('y', 8000))[1]) == null && r.Add(three[1]) == null && r.Add(three[2]) == null);
+        r.Add(three[0]);
+        Check("clip: a chunk with another total drops the copy",
+            r.Add("clip\t1\t2\t4\ty") == null && r.Add(three[1]) == null && r.Add(three[2]) == null);
         r.Add(three[0]); r.Add(three[1]); r.Reset();
         Check("clip: nothing is left after a reset", r.Add(three[2]) == null);
 

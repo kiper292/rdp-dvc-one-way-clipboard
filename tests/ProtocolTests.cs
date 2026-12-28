@@ -16,6 +16,7 @@ static partial class Tests
 
         IList<string> chunks = ClipFrame.Chunks(1, new string('a', 8000));
         p.Received(chunks[0], 20000);
+        p.Received("beat", 25000);      // the copy goes on past it
         p.Received(chunks[1], 30000);
         Check("protocol: nothing is applied before the last chunk", applied.Count == 0);
         Check("protocol: chunks are a sign of life", !p.Dead(59999) && p.Dead(60000));

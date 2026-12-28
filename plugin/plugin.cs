@@ -370,8 +370,11 @@ namespace ClipPlugin
             {
                 string command = args.Length == 0 ? "" : args[0];
                 if (string.Equals(command, "-Embedding", StringComparison.OrdinalIgnoreCase))
-                    return Quietly(Serve, Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "clip-plugin.log"));
+                {
+                    string log = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "clip-plugin.log");
+                    return Quietly(() => Serve(log), log);
+                }
                 if (command == "register" && args.Length == 1) return Register();
                 if (command == "unregister" && args.Length == 1) return Unregister();
                 Show("Usage:\n  clip-plugin.exe register\n  clip-plugin.exe unregister\n\n" +
@@ -395,6 +398,20 @@ namespace ClipPlugin
             }
         }
 
+        // Writes the first failure it gets to the log, and nothing of the later ones. No message: it
+        // could hold copied text.
+        internal static Action<Exception> FirstTo(string log)
+        {
+            bool written = false;
+            return e =>
+            {
+                if (written) return;
+                written = true;
+                try { File.WriteAllText(log, DateTime.Now + "\r\n" + e.GetType().FullName + "\r\n" + e.StackTrace); }
+                catch (Exception) { }
+            };
+        }
+
         static int Register()
         {
             Registration.Apply(Registry.CurrentUser, Assembly.GetExecutingAssembly().Location);
@@ -408,7 +425,7 @@ namespace ClipPlugin
         }
 
         // Serves mstsc until there is none left and no channel is open.
-        static int Serve()
+        static int Serve(string log)
         {
             Stopwatch clock = Stopwatch.StartNew();
             Guid clsid = new Guid(Registration.Clsid);
@@ -419,7 +436,7 @@ namespace ClipPlugin
             {
                 long now = clock.ElapsedMilliseconds;
                 channels.Broadcast(sender.Plan(text, now), now);
-            }))
+            }, FirstTo(log)))
             {
                 int cookie;
                 // local server, for many clients, suspended until resumed

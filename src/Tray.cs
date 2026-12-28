@@ -87,7 +87,8 @@ class Tray : ApplicationContext
         ui.BeginInvoke((MethodInvoker)delegate { Note(LastCopy.TooBig); });
     }
 
-    // False if another program holds the clipboard all along. Each attempt tries for about a second.
+    // False if the text cannot be set, as when another program holds the clipboard all along. Each
+    // attempt tries for about a second.
     public static bool SetText(string text)
     {
         for (int i = 0; i < Attempts; i++)
@@ -98,6 +99,8 @@ class Tray : ApplicationContext
                 return true;
             }
             catch (ExternalException) { }
+            // Anything else will not be better next time, and must not reach the WinForms error dialog.
+            catch (Exception) { return false; }
         }
         return false;
     }

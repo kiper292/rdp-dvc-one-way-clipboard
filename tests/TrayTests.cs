@@ -59,6 +59,8 @@ static partial class Tests
         Check("clipboard: gives up without an exception", !Tray.SetText("never"));
         Thread.Sleep(4000);         // until it is free again
 
+        Check("clipboard: a refused text gives false, no exception", !Tray.SetText(""));
+
         using (var tray = new Tray(() => false))
         {
             var worker = new Thread(() => tray.Apply("from another thread"));

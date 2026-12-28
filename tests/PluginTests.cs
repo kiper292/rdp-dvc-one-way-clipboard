@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using ClipPlugin;
 using Microsoft.Win32;
@@ -53,5 +54,21 @@ static partial class Tests
         finally { Marshal.FreeHGlobal(data); }
         Check("channel: a new one gets a repeated text again", sender.Plan("t", 1).Count == 1);
         callback.OnClose();
+
+        // A file of our own, so that the real log stays as it is.
+        string log = Path.Combine(Path.GetTempPath(), "rdp-clip-test-" + Guid.NewGuid() + ".log");
+        try
+        {
+            Action<Exception> failed = ClipPlugin.Program.FirstTo(log);
+            try { throw new InvalidOperationException("copied text"); }
+            catch (Exception e) { failed(e); }
+            string written = File.ReadAllText(log);
+            Check("log: the type and the stack, not the message", written.Contains("System.InvalidOperationException")
+                && written.Contains("PluginTests") && !written.Contains("copied text"));
+            failed(new ArgumentException());
+            Check("log: only the first failure", File.ReadAllText(log) == written);
+        }
+        finally { File.Delete(log); }
+        ClipPlugin.Program.FirstTo(Path.Combine(log, "no such folder"))(new Exception());    // no exception
     }
 }

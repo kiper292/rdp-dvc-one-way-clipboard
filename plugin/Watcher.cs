@@ -11,13 +11,14 @@ namespace ClipPlugin
     // clipboard wants an STA thread.
     class ClipboardWatcher : IDisposable
     {
-        const int Attempts = 3;
+        const int Attempts = 3, Retries = 3;
 
         readonly Thread thread;
         IntPtr window;
 
-        // copied is called on the watcher's thread, with null if there is no text.
-        public ClipboardWatcher(Action<string> copied)
+        // copied is called on the watcher's thread, with null if there is no text. failed gets what
+        // goes wrong there, copied's own exceptions included.
+        public ClipboardWatcher(Action<string> copied, Action<Exception> failed)
         {
             Exception failure = null;
             using (var ready = new ManualResetEvent(false))
@@ -27,7 +28,7 @@ namespace ClipPlugin
                     Listener listener;
                     try
                     {
-                        listener = new Listener(copied);
+                        listener = new Listener(copied, failed);
                         window = listener.Handle;
                     }
                     catch (Exception e)
@@ -62,6 +63,15 @@ namespace ClipPlugin
             return false;
         }
 
+        // WinForms can swallow a failure to read: there is a text, but it comes out empty. Whether to
+        // read once more for the same change, counted in done.
+        public static bool ReadAgain(string text, ref int done)
+        {
+            if (text != "" || done >= Retries) return false;
+            done++;
+            return true;
+        }
+
         // Posted, so that a call of copied that is under way ends first. The wait for it is bounded.
         public void Dispose()
         {
@@ -86,12 +96,16 @@ namespace ClipPlugin
             static extern bool RemoveClipboardFormatListener(IntPtr window);
 
             readonly Action<string> copied;
+            readonly Action<Exception> failed;
+            bool reading;
+            int again;          // how often the current change was read again
             // One copy can change the clipboard several times: it is read once it has been quiet.
             readonly System.Windows.Forms.Timer quiet = new System.Windows.Forms.Timer { Interval = 150 };
 
-            public Listener(Action<string> copied)
+            public Listener(Action<string> copied, Action<Exception> failed)
             {
                 this.copied = copied;
+                this.failed = failed;
                 quiet.Tick += (s, e) => Report();
                 CreateHandle(new CreateParams { Parent = new IntPtr(-3) });     // HWND_MESSAGE
                 if (!AddClipboardFormatListener(Handle))
@@ -106,6 +120,7 @@ namespace ClipPlugin
             {
                 if (m.Msg == ClipboardUpdate)
                 {
+                    again = 0;
                     quiet.Stop();
                     quiet.Start();
                 }
@@ -121,14 +136,31 @@ namespace ClipPlugin
 
             void Report()
             {
+                quiet.Stop();
+                // A read waits for a slow owner of the clipboard and handles messages meanwhile, so a
+                // new change and the timer can get here again. The newer text must not go out first
+                // and the older one after it: the newer one is read once this read is over.
+                if (reading)
+                {
+                    quiet.Start();
+                    return;
+                }
+                reading = true;
                 // An exception that got out of here would bring up the WinForms error dialog.
                 try
                 {
-                    quiet.Stop();
                     string text;
-                    if (TryRead(() => Clipboard.ContainsText() ? Clipboard.GetText() : null, out text)) copied(text);
+                    if (!TryRead(() => Clipboard.ContainsText() ? Clipboard.GetText() : null, out text)) return;
+                    // Not at once: such a failure returns immediately.
+                    if (ReadAgain(text, ref again)) quiet.Start();
+                    else if (text != "") copied(text);
                 }
-                catch (Exception) { }
+                catch (Exception e)
+                {
+                    try { failed(e); }
+                    catch (Exception) { }
+                }
+                finally { reading = false; }
             }
         }
     }
