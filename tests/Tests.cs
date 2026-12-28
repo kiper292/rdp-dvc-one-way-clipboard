@@ -16,6 +16,7 @@ static partial class Tests
     {
         ClipTests();
         ProtocolTests();
+        OutgoingTests();
         ChannelTests();
         TrayTests();
         PluginTests();
