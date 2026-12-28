@@ -91,7 +91,11 @@ namespace ClipPlugin
             }
 
             long total = 0;
-            foreach (string path in files) total += Size(path);
+            foreach (string path in files)
+            {
+                if (!Until(() => true)) return;     // many on a slow share take long: beats go on
+                total += Size(path);
+            }
             lock (gate) offered = true;     // before the line: its answer may come at once
             Say("files\t" + files.Length + "\t" + total);
             if (!Until(() => go)) return;

@@ -1,5 +1,6 @@
 // Plays mstsc on this PC against the real clip-plugin.exe. Run bin\live.exe after build.ps1; it takes
-// about a minute and a half and leaves nothing in the registry. It uses the clipboard: copy nothing
+// about a minute and a half and unregisters the plugin again; only Windows' own note of the dialog's last
+// folder stays in the registry. It uses the clipboard: copy nothing
 // while it runs. The clipboard's text is put back; anything else that was on it is lost. The plugin's
 // Open dialog appears a few times and is worked by the test: leave it alone.
 using System;
@@ -87,8 +88,8 @@ static class Live
     const string Title = "The remote PC asks for files: choose what to send";
     static readonly string Mark = "rdp-clip-live-" + Guid.NewGuid().ToString("N");
     static readonly string Folder = Path.Combine(Path.GetTempPath(), Mark);
-    static readonly string Log = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "clip-plugin.log");
+    static readonly string[] Logs = new[] { "clip-plugin.log", "clip-plugin-files.log" }.Select(name => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), name)).ToArray();
 
     delegate bool EnumProc(IntPtr window, IntPtr parameter);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc each, IntPtr parameter);
@@ -125,7 +126,7 @@ static class Live
         }
         DateTime start = DateTime.Now.AddSeconds(-1);
         // A log that is there is the user's: it is put back.
-        byte[] log = File.Exists(Log) ? File.ReadAllBytes(Log) : null;
+        byte[][] logs = Logs.Select(log => File.Exists(log) ? File.ReadAllBytes(log) : null).ToArray();
         try
         {
             Checks(start);
@@ -142,7 +143,7 @@ static class Live
             try { Cleanup(start); }
             finally
             {
-                RemoveTraces(log);
+                RemoveTraces(logs);
                 // Last, when no plugin of this run is left to send it anywhere.
                 if (string.IsNullOrEmpty(saved)) OnClipboard(Clipboard.Clear);
                 else OnClipboard(() => Clipboard.SetText(saved));
@@ -329,22 +330,47 @@ static class Live
         }
 
         channel = new FakeFileChannel { HoldAt = 2 };
-        callback = AcceptFile(first, channel, "F6 a new channel");
-        dialog = Pick(server, callback, "F6 a pick after all that shows a dialog");
+        callback = SendBig(server, first, channel, big, "F6 a pick after all that shows a dialog");
+        Within(10, () => callback.OnClose());
+        channel.Release.Set();                  // the write under way still succeeds
+        Check("F6 OnClose in the middle of a file leaves it free", BecomesFree(big), "held after 5 s");
+        byte[] begin, block, held, more;
+        bool sent = channel.Written.TryTake(out begin, 3000) && channel.Written.TryTake(out block, 3000)
+            && channel.Written.TryTake(out held, 3000) && FileFrame.IsData(held);
+        Check("F6 and nothing follows the block that was under way",
+            sent && !channel.Written.TryTake(out more, 1000), sent ? "more messages" : "not two blocks");
+
+        channel = new FakeFileChannel { HoldAt = 2 };
+        callback = SendBig(server, first, channel, big, "F6 one more dialog");
+        channel.Gone = true;
+        channel.Release.Set();
+        Check("F6 a write that fails leaves the file free", BecomesFree(big), "held after 5 s");
+        Within(10, () => callback.OnClose());
+
+        string written = string.Join(", ", Logs.Where(log => File.Exists(log)
+            && File.GetLastWriteTime(log) >= server.StartTime));
+        Check("F6 and none of this is logged", written == "", written);
+    }
+
+    // A download of the big file alone, up to the block whose write is held.
+    static IWTSVirtualChannelCallback SendBig(Process server, FakeMstsc mstsc, FakeFileChannel channel,
+        string big, string name)
+    {
+        IWTSVirtualChannelCallback callback = AcceptFile(mstsc, channel, "F6 a new channel");
+        IntPtr dialog = Pick(server, callback, name);
         Choose(dialog, "\"" + big + "\"");
-        line = NextLine(channel);
+        string line = NextLine(channel);
         Check("F6 one file is offered", line == "files\t1\t300000", line ?? "nothing");
         Send(callback, "go");
         Check("F6 the file is being sent", channel.Held.Wait(10000) && !Free(big), "no second block, or not open");
-        Within(10, () => callback.OnClose());
-        channel.Gone = true;
-        channel.Release.Set();
-        Stopwatch wait = Stopwatch.StartNew();
-        while (!Free(big) && wait.ElapsedMilliseconds < 5000) Thread.Sleep(50);
-        Check("F6 OnClose in the middle of a file leaves it free", Free(big), "held after 5 s");
+        return callback;
+    }
 
-        bool logged = File.Exists(Log) && File.GetLastWriteTime(Log) >= server.StartTime;
-        Check("F6 and none of this is logged", !logged, logged ? File.ReadAllText(Log) : "");
+    static bool BecomesFree(string path)
+    {
+        Stopwatch wait = Stopwatch.StartNew();
+        while (!Free(path) && wait.ElapsedMilliseconds < 5000) Thread.Sleep(50);
+        return Free(path);
     }
 
     static IWTSVirtualChannelCallback AcceptFile(FakeMstsc mstsc, FakeFileChannel channel, string name)
@@ -450,12 +476,13 @@ static class Live
         PostMessage(dialog, 0x111 /* WM_COMMAND */, new IntPtr(1) /* IDOK */, IntPtr.Zero);
     }
 
-    static void RemoveTraces(byte[] log)
+    static void RemoveTraces(byte[][] logs)
     {
         try
         {
-            if (log != null) File.WriteAllBytes(Log, log);
-            else File.Delete(Log);
+            for (int i = 0; i < Logs.Length; i++)
+                if (logs[i] != null) File.WriteAllBytes(Logs[i], logs[i]);
+                else File.Delete(Logs[i]);
             if (Directory.Exists(Folder)) Directory.Delete(Folder, true);
             // The dialog puts what was chosen into the recent files.
             foreach (string link in Directory.GetFiles(Environment.GetFolderPath(Environment.SpecialFolder.Recent), Mark + "*"))

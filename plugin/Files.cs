@@ -37,7 +37,8 @@ namespace ClipPlugin
     }
 
     // One per open file channel, which is one download. The callbacks only note what came; a thread
-    // of its own does the download and all the writing.
+    // of its own does the download and all the writing. It starts with the pick: a channel that never
+    // asks for files costs no thread of the process that serves text.
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     public class FileCallback : IWTSVirtualChannelCallback
     {
@@ -45,6 +46,8 @@ namespace ClipPlugin
 
         readonly IWTSVirtualChannel channel;
         readonly Outgoing outgoing;
+        readonly Thread download;
+        int started;                            // 1 once the download's thread is
 
         internal FileCallback(IWTSVirtualChannel channel, Stopwatch clock, Action<Exception> failed)
         {
@@ -52,7 +55,7 @@ namespace ClipPlugin
             Action close = null;                // of the dialog, if one was opened
             outgoing = new Outgoing(picked => Picker.TryPick(picked, out close), Write,
                 () => clock.ElapsedMilliseconds, failed);
-            Thread download = new Thread(() =>
+            download = new Thread(() =>
             {
                 // Nothing of files may end the process: text goes through it too.
                 try
@@ -63,7 +66,6 @@ namespace ClipPlugin
                 catch (Exception e) { failed(e); }
             }) { IsBackground = true };
             download.SetApartmentState(ApartmentState.MTA);
-            download.Start();
         }
 
         public int OnDataReceived(uint size, IntPtr buffer)
@@ -73,7 +75,9 @@ namespace ClipPlugin
                 if (size > MessageLimit) return Com.Ok;
                 byte[] data = new byte[size];
                 Marshal.Copy(buffer, data, 0, data.Length);
-                outgoing.Received(Encoding.UTF8.GetString(data));
+                string line = Encoding.UTF8.GetString(data);
+                outgoing.Received(line);
+                if (line == "pick" && Interlocked.Exchange(ref started, 1) == 0) download.Start();
                 return Com.Ok;
             }
             catch (Exception) { return Com.Fail; }

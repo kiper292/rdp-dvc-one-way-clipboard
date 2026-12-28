@@ -444,18 +444,19 @@ namespace ClipPlugin
             Guid clsid = new Guid(Registration.Clsid);
             Channels channels = new Channels();
             ClipSender sender = new ClipSender();
-            Action<Exception> failed = FirstTo(log);     // one for all: the log holds one failure
-            Picker.Failed = failed;
+            // Files have a log of their own: theirs must not take the place of a later one of the clipboard.
+            Action<Exception> filesFailed = FirstTo(Path.Combine(Path.GetDirectoryName(log), "clip-plugin-files.log"));
+            Picker.Failed = filesFailed;
             // Before mstsc is served: a plugin that cannot watch must not look as if it worked.
             using (new ClipboardWatcher(text =>
             {
                 long now = clock.ElapsedMilliseconds;
                 channels.Broadcast(sender.Plan(text, now), now);
-            }, failed))
+            }, FirstTo(log)))
             {
                 int cookie;
                 // local server, for many clients, suspended until resumed
-                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, sender, clock, failed), 4, 1 | 4, out cookie));
+                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, sender, clock, filesFailed), 4, 1 | 4, out cookie));
                 Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
                 WhileNeeded(channels, clock);
                 Com.CoRevokeClassObject(cookie);
