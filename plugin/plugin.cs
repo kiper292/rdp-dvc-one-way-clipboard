@@ -1,0 +1,327 @@
+// The main PC side of the one-way clipboard: sends text over the RDP channel.
+// mstsc starts clip-plugin.exe through COM when it connects. By hand:
+//   clip-plugin.exe register
+//   clip-plugin.exe unregister
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ClipPlugin
+{
+    // The COM interfaces of the RDP client, from tsvirtualchannels.h.
+    [ComImport, ComVisible(true), Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IClassFactory
+    {
+        [PreserveSig] int CreateInstance(IntPtr outer, ref Guid iid, out IntPtr instance);
+        [PreserveSig] int LockServer([MarshalAs(UnmanagedType.Bool)] bool locked);
+    }
+
+    [ComImport, ComVisible(true), Guid("A1230201-1439-4E62-A414-190D0AC3D40E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWTSPlugin
+    {
+        [PreserveSig] int Initialize([MarshalAs(UnmanagedType.Interface)] IWTSVirtualChannelManager manager);
+        [PreserveSig] int Connected();
+        [PreserveSig] int Disconnected(uint code);
+        [PreserveSig] int Terminated();
+    }
+
+    [ComImport, ComVisible(true), Guid("A1230205-D6A7-11D8-B9FD-000BDBD1F198"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWTSVirtualChannelManager
+    {
+        [PreserveSig] int CreateListener(
+            [MarshalAs(UnmanagedType.LPStr)] string channelName,
+            uint flags,
+            [MarshalAs(UnmanagedType.Interface)] IWTSListenerCallback callback,
+            [MarshalAs(UnmanagedType.Interface)] out IWTSListener listener);
+    }
+
+    [ComImport, ComVisible(true), Guid("A1230206-9A39-4D58-8674-CDB4DFF4E73B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWTSListener
+    {
+        [PreserveSig] int GetConfiguration([MarshalAs(UnmanagedType.Interface)] out object propertyBag);
+    }
+
+    [ComImport, ComVisible(true), Guid("A1230203-D6A7-11D8-B9FD-000BDBD1F198"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWTSListenerCallback
+    {
+        [PreserveSig] int OnNewChannelConnection(
+            [MarshalAs(UnmanagedType.Interface)] IWTSVirtualChannel channel,
+            [MarshalAs(UnmanagedType.BStr)] string data,
+            [MarshalAs(UnmanagedType.Bool)] out bool accept,
+            [MarshalAs(UnmanagedType.Interface)] out IWTSVirtualChannelCallback callback);
+    }
+
+    [ComImport, ComVisible(true), Guid("A1230207-D6A7-11D8-B9FD-000BDBD1F198"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWTSVirtualChannel
+    {
+        [PreserveSig] int Write(uint size, IntPtr buffer, IntPtr reserved);
+        [PreserveSig] int Close();
+    }
+
+    [ComImport, ComVisible(true), Guid("A1230204-D6A7-11D8-B9FD-000BDBD1F198"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IWTSVirtualChannelCallback
+    {
+        [PreserveSig] int OnDataReceived(uint size, IntPtr buffer);
+        [PreserveSig] int OnClose();
+    }
+
+    // The writes of one channel on their way to mstsc, in order. It might not serve one made inside a
+    // COM callback until the callback returns, so the callbacks only queue them. A thread of its own
+    // writes: a write that blocks must not hold up another channel. The thread ends when nothing is
+    // left to write.
+    public class ReplyQueue
+    {
+        readonly Queue<Action> writes = new Queue<Action>();    // also the lock
+        bool writing;                                           // a thread is at work on them
+
+        public void Add(Action write)
+        {
+            lock (writes)
+            {
+                writes.Enqueue(write);
+                if (writing) return;
+                writing = true;
+            }
+            Thread writer = new Thread(Run) { IsBackground = true };
+            writer.SetApartmentState(ApartmentState.MTA);
+            writer.Start();
+        }
+
+        void Run()
+        {
+            while (true)
+            {
+                Action write;
+                lock (writes)
+                {
+                    if (writes.Count == 0)
+                    {
+                        writing = false;
+                        return;
+                    }
+                    write = writes.Dequeue();
+                }
+                // A channel that is gone needs no answer: the receiver asks again on the next one.
+                try { write(); }
+                catch (Exception) { }
+            }
+        }
+    }
+
+    // COM makes one of these for each mstsc.
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class Plugin : IWTSPlugin, IWTSListenerCallback
+    {
+        public int Initialize(IWTSVirtualChannelManager manager)
+        {
+            try
+            {
+                IWTSListener listener;
+                return manager.CreateListener("rdp-clip", 0, this, out listener);
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+
+        public int Connected() { return Com.Ok; }
+        public int Disconnected(uint code) { return Com.Ok; }
+        public int Terminated() { return Com.Ok; }
+
+        public int OnNewChannelConnection(IWTSVirtualChannel channel, string data, out bool accept,
+            out IWTSVirtualChannelCallback callback)
+        {
+            accept = false;
+            callback = null;
+            try
+            {
+                callback = new ChannelCallback(channel);
+                accept = true;
+                return Com.Ok;
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+    }
+
+    // One per open channel.
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class ChannelCallback : IWTSVirtualChannelCallback
+    {
+        readonly IWTSVirtualChannel channel;
+        readonly ReplyQueue replies = new ReplyQueue();
+        const uint MessageLimit = 4000;         // in bytes; no line of the receiver is as long
+
+        public ChannelCallback(IWTSVirtualChannel channel)
+        {
+            this.channel = channel;
+        }
+
+        public int OnDataReceived(uint size, IntPtr buffer)
+        {
+            try
+            {
+                if (size > MessageLimit) return Com.Ok;
+                byte[] data = new byte[size];
+                Marshal.Copy(buffer, data, 0, data.Length);
+                string line = Encoding.UTF8.GetString(data);
+                if (line == "beat") Reply("beat");
+                // A fixed text of one full chunk, so that RDP has to split it. Sent here and not on
+                // Connected(): the channel does not exist yet at that point.
+                else if (line.StartsWith("hello", StringComparison.Ordinal))
+                    Reply("clip\t1\t1\t1\tSTART " + new string('x', 3480) + " END");
+                return Com.Ok;
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+
+        public int OnClose() { return Com.Ok; }
+
+        void Reply(string line)
+        {
+            replies.Add(() => Write(line));
+        }
+
+        void Write(string line)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(line);
+            IntPtr buffer = Marshal.AllocHGlobal(data.Length);
+            try
+            {
+                Marshal.Copy(data, 0, buffer, data.Length);
+                channel.Write((uint)data.Length, buffer, IntPtr.Zero);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class Factory : IClassFactory
+    {
+        public int CreateInstance(IntPtr outer, ref Guid iid, out IntPtr instance)
+        {
+            instance = IntPtr.Zero;
+            try
+            {
+                if (outer != IntPtr.Zero) return unchecked((int)0x80040110);    // CLASS_E_NOAGGREGATION
+                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin());
+                try { return Marshal.QueryInterface(unknown, ref iid, out instance); }
+                finally { Marshal.Release(unknown); }
+            }
+            catch (Exception) { return Com.Fail; }
+        }
+
+        public int LockServer(bool locked) { return Com.Ok; }
+    }
+
+    static class Com
+    {
+        public const int Ok = 0;
+        public const int Fail = unchecked((int)0x80004005);     // E_FAIL
+
+        [DllImport("ole32.dll")]
+        public static extern int CoRegisterClassObject(ref Guid clsid,
+            [MarshalAs(UnmanagedType.IUnknown)] object factory, int context, int flags, out int cookie);
+        [DllImport("ole32.dll")] public static extern int CoResumeClassObjects();
+        [DllImport("ole32.dll")] public static extern int CoSuspendClassObjects();
+        [DllImport("ole32.dll")] public static extern int CoRevokeClassObject(int cookie);
+    }
+
+    static class Program
+    {
+        const string Clsid = "{6F448C2D-7088-464F-9093-EC9CC01F9ADF}";
+        const string AddInKey = @"Software\Microsoft\Terminal Server Client\Default\AddIns\RdpClip";
+        const string ClsidKey = @"Software\Classes\CLSID\" + Clsid;
+
+        [MTAThread]
+        static int Main(string[] args)
+        {
+            try
+            {
+                string command = args.Length == 0 ? "" : args[0];
+                if (string.Equals(command, "-Embedding", StringComparison.OrdinalIgnoreCase))
+                    return Quietly(Serve, Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "clip-plugin.log"));
+                if (command == "register" && args.Length == 1) return Register();
+                if (command == "unregister" && args.Length == 1) return Unregister();
+                Show("Usage:\n  clip-plugin.exe register\n  clip-plugin.exe unregister\n\n" +
+                    "Once registered, mstsc starts the program by itself.");
+            }
+            catch (Exception e) { Show(e.Message); }
+            return 1;
+        }
+
+        static void Show(string text) { MessageBox.Show(text, "clip-plugin"); }
+
+        // For what mstsc started: nobody asked for a window, so an exception goes to the log instead.
+        internal static int Quietly(Func<int> serve, string log)
+        {
+            try { return serve(); }
+            catch (Exception e)
+            {
+                try { File.WriteAllText(log, DateTime.Now + "\r\n" + e); }
+                catch (Exception) { }
+                return 1;
+            }
+        }
+
+        static int Register()
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(ClsidKey + @"\LocalServer32"))
+                key.SetValue(null, "\"" + Assembly.GetExecutingAssembly().Location + "\"");
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AddInKey))
+                key.SetValue("Name", Clsid);
+            return 0;
+        }
+
+        static int Unregister()
+        {
+            foreach (string key in new[] { AddInKey, ClsidKey })
+                Registry.CurrentUser.DeleteSubKeyTree(key, false);
+            return 0;
+        }
+
+        // Serves mstsc until there is none left.
+        static int Serve()
+        {
+            Stopwatch clock = Stopwatch.StartNew();
+            Guid clsid = new Guid(Clsid);
+            int cookie;
+            // local server, for many clients, suspended until resumed
+            Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(), 4, 1 | 4, out cookie));
+            Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
+
+            long look = 60000;                          // when to ask next whether we are still needed
+            while (true)
+            {
+                Thread.Sleep(200);
+                try
+                {
+                    if (clock.ElapsedMilliseconds < look) continue;
+                    look = clock.ElapsedMilliseconds + 5000;
+                    if (!Unused()) continue;
+                    // No new activation can arrive now; one that did just before shows in the second look.
+                    Com.CoSuspendClassObjects();
+                    if (Unused()) break;
+                    Com.CoResumeClassObjects();
+                }
+                // A failed pass must not leave a registered plugin that no longer serves. Resuming
+                // does no harm if nothing was suspended.
+                catch (Exception) { Com.CoResumeClassObjects(); }
+            }
+            Com.CoRevokeClassObject(cookie);
+            return 0;
+        }
+
+        static bool Unused()
+        {
+            Process[] found = Process.GetProcessesByName("mstsc");
+            foreach (Process p in found) p.Dispose();
+            return found.Length == 0;
+        }
+    }
+}
