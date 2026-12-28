@@ -170,10 +170,13 @@ namespace ClipPlugin
 
         static string[] Ask(ManualResetEventSlim unwanted)
         {
-            // An owner that is on top brings the dialog in front of mstsc, a full-screen one too.
+            // The user works in mstsc, and Windows may leave a window of ours behind it, one on top too, and
+            // without the keys. One that mstsc's owns comes in front of it and gets them.
+            IntPtr mstsc = ActiveMstsc();
+            bool tied = mstsc != IntPtr.Zero;
             using (var owner = new Form
             {
-                FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, TopMost = true,
+                FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
                 StartPosition = FormStartPosition.CenterScreen, Size = Size.Empty
             })
             using (var dialog = new OpenFileDialog
@@ -186,15 +189,59 @@ namespace ClipPlugin
             {
                 look.Tick += (s, e) =>
                 {
-                    try { if (unwanted.IsSet) CloseDialogs(); }
+                    try
+                    {
+                        // No longer than it takes: tied together, one that hangs holds up the other.
+                        IntPtr active = GetForegroundWindow();
+                        if (tied && active != owner.Handle && IsOurs(active))
+                        {
+                            tied = false;
+                            SetWindowLongPtr(owner.Handle, Owner, IntPtr.Zero);
+                            ToTop(owner.Handle);
+                            ToTop(active);
+                        }
+                        if (unwanted.IsSet) CloseDialogs();
+                    }
                     catch (Exception error) { Failed(error); }
                 };
+                if (tied) SetWindowLongPtr(owner.Handle, Owner, mstsc);
                 owner.Show();
+                // Not before: .NET can lose it for a window that is not there yet.
+                if (!tied) owner.TopMost = true;
                 owner.Activate();
                 look.Start();
-                if (unwanted.IsSet || dialog.ShowDialog(owner) != DialogResult.OK) return null;
-                return dialog.FileNames;
+                try
+                {
+                    if (unwanted.IsSet || dialog.ShowDialog(owner) != DialogResult.OK) return null;
+                    return dialog.FileNames;
+                }
+                finally
+                {
+                    // The user goes on where the dialog came up, unless they have gone elsewhere since.
+                    if (mstsc != IntPtr.Zero && IsOurs(GetForegroundWindow())) SetForegroundWindow(mstsc);
+                }
             }
+        }
+
+        // The window of mstsc if it is the active one, else zero.
+        static IntPtr ActiveMstsc()
+        {
+            IntPtr window = GetForegroundWindow();
+            StringBuilder name = new StringBuilder(32);
+            return GetClassName(window, name, name.Capacity) > 0 && name.ToString() == "TscShellContainerClass"
+                ? window : IntPtr.Zero;
+        }
+
+        // Whether the window is one of this thread.
+        static bool IsOurs(IntPtr window)
+        {
+            int process;
+            return GetWindowThreadProcessId(window, out process) == GetCurrentThreadId();
+        }
+
+        static void ToTop(IntPtr window)
+        {
+            SetWindowPos(window, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0, 0x13 /* no size, move or activation */);
         }
 
         // The dialog of this thread and what it has opened itself, the innermost first: the others
@@ -211,8 +258,17 @@ namespace ClipPlugin
             }, IntPtr.Zero);
         }
 
+        const int Owner = -8;       // GWLP_HWNDPARENT, which for a window like ours is the owner
+
         delegate bool EnumProc(IntPtr window, IntPtr parameter);
 
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int process);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, int flags);
         [DllImport("kernel32.dll")] static extern int GetCurrentThreadId();
         [DllImport("user32.dll")] static extern bool EnumThreadWindows(int thread, EnumProc each, IntPtr parameter);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]

@@ -2,7 +2,8 @@
 // about a minute and a quarter and unregisters the plugin again; only Windows' own note of the dialog's last
 // folder stays in the registry. It uses the clipboard: copy nothing
 // while it runs. The clipboard's text is put back; anything else that was on it is lost. The plugin's
-// Open dialog appears a few times and is worked by the test: leave it alone.
+// Open dialog appears a few times, twice over an empty window that fills the screen, and is worked by the
+// test: leave both alone.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -76,6 +77,67 @@ public class FakeFileChannel : IWTSVirtualChannel
     public int Close() { return 0; }
 }
 
+// A full-screen window that Windows takes for mstsc's, in this process: to the plugin that is another program's.
+class FakeWindow : IDisposable
+{
+    delegate IntPtr Procedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WindowClass
+    {
+        public uint Style;
+        public Procedure Procedure;
+        public int ClassExtra, WindowExtra;
+        public IntPtr Instance, Icon, Cursor, Background;
+        public string Menu, Name;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClass(ref WindowClass c);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowEx(int exStyle, string name, string title, uint style, int x, int y,
+        int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr DefWindowProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+
+    static readonly Procedure Default = DefWindowProc;      // kept: Windows calls it as long as the class is there
+    public IntPtr Handle;
+    readonly Thread thread;
+    readonly ManualResetEventSlim up = new ManualResetEventSlim(), end = new ManualResetEventSlim();
+
+    public FakeWindow()
+    {
+        thread = new Thread(() =>
+        {
+            WindowClass c = new WindowClass { Procedure = Default, Name = "TscShellContainerClass", Background = new IntPtr(13) };
+            RegisterClass(ref c);
+            Rectangle screen = Screen.PrimaryScreen.Bounds;
+            Handle = CreateWindowEx(0, c.Name, "live.exe plays mstsc", 0x90000000 /* WS_POPUP | WS_VISIBLE */,
+                screen.X, screen.Y, screen.Width, screen.Height, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            // With a key held, as if the user had pressed it here: else Windows may refuse. F24 does nothing.
+            keybd_event(0x87, 0, 0, UIntPtr.Zero);
+            SetForegroundWindow(Handle);
+            keybd_event(0x87, 0, 2, UIntPtr.Zero);
+            up.Set();
+            while (!end.IsSet)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+            DestroyWindow(Handle);
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        up.Wait(5000);
+    }
+
+    public void Dispose()
+    {
+        end.Set();
+        thread.Join(5000);
+    }
+}
+
 static class Live
 {
     const int Quiet = 1500;                     // well over the plugin's debounce of 150 ms
@@ -97,6 +159,8 @@ static class Live
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, int which);
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window, int which);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
@@ -253,6 +317,8 @@ static class Live
         File.WriteAllBytes(empty, new byte[0]);
         string both = "\"" + big + "\" \"" + empty + "\"";
 
+        OverMstsc(server, first);
+
         FakeFileChannel channel = new FakeFileChannel { HoldAt = 3 };
         IWTSVirtualChannelCallback callback = AcceptFile(first, channel, "F1 a file channel is accepted");
         Send(callback, "pick");
@@ -350,6 +416,68 @@ static class Live
         string written = string.Join(", ", Logs.Where(log => File.Exists(log)
             && File.GetLastWriteTime(log) >= server.StartTime));
         Check("F6 and none of this is logged", written == "", written);
+    }
+
+    // The user works in a full-screen mstsc: the dialog has to come up in front of it and take the keys.
+    static void OverMstsc(Process server, FakeMstsc mstsc)
+    {
+        using (FakeWindow window = new FakeWindow())
+        {
+            if (!Within(() => GetForegroundWindow() == window.Handle))
+            {
+                Console.WriteLine("skip F7 the window that plays mstsc does not become the active one");
+                skipped++;
+                return;
+            }
+            foreach (bool cancel in new[] { false, true })
+            {
+                FakeFileChannel channel = new FakeFileChannel();
+                IWTSVirtualChannelCallback callback = AcceptFile(mstsc, channel, "F7 a file channel is accepted");
+                IntPtr dialog = Pick(server, callback, "F7 a dialog while mstsc is active");
+                Check("F7 it takes the keys", Within(() => GetForegroundWindow() == dialog), "another window has them");
+                Check("F7 it is in front of mstsc", InFront(dialog, window.Handle), "behind");
+                // Tied together, one of the two that hangs would hold up the other.
+                Check("F7 it lets go of mstsc", Within(() => !Owners(dialog).Contains(window.Handle)), "still tied to it");
+                Check("F7 and is still in front", InFront(dialog, window.Handle) && OnTop(dialog), "behind, or not on top");
+                Check("F7 mstsc can be used meanwhile", IsWindowEnabled(window.Handle), "disabled");
+                if (cancel) Send(callback, "cancel");
+                else PostMessage(dialog, 0x111 /* WM_COMMAND */, new IntPtr(2) /* IDCANCEL */, IntPtr.Zero);
+                Check("F7 it closes with " + (cancel ? "cancel" : "its button"), Gone(server), "still there after 5 s");
+                Check("F7 and mstsc has the keys again", Within(() => GetForegroundWindow() == window.Handle), "another window has them");
+                Within(10, () => callback.OnClose());
+            }
+        }
+    }
+
+    // Whether it comes true within 3 s.
+    static bool Within(Func<bool> done)
+    {
+        Stopwatch wait = Stopwatch.StartNew();
+        while (!done())
+        {
+            if (wait.ElapsedMilliseconds >= 3000) return false;
+            Thread.Sleep(20);
+        }
+        return true;
+    }
+
+    // EnumWindows goes from the front to the back.
+    static bool InFront(IntPtr window, IntPtr other)
+    {
+        List<IntPtr> all = new List<IntPtr>();
+        EnumWindows((each, parameter) =>
+        {
+            all.Add(each);
+            return true;
+        }, IntPtr.Zero);
+        return all.Contains(window) && all.IndexOf(window) < all.IndexOf(other);
+    }
+
+    static List<IntPtr> Owners(IntPtr window)
+    {
+        List<IntPtr> all = new List<IntPtr>();
+        while ((window = GetWindow(window, 4 /* GW_OWNER */)) != IntPtr.Zero) all.Add(window);
+        return all;
     }
 
     // A download of the big file alone, up to the block whose write is held.
