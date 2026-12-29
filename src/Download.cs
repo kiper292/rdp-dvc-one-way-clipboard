@@ -12,6 +12,7 @@ class Download
     // Ends every wait, also for a write to the channel: only for a thread that does not end by itself.
     readonly ManualResetEvent stop = new ManualResetEvent(false);
     readonly Thread thread;
+    internal Action<Thread> Launch = t => t.Start();
 
     public readonly Incoming Incoming;
 
@@ -24,7 +25,12 @@ class Download
 
     public DownloadProgress Progress { get { return Incoming.Progress; } }
 
-    public void Start() { thread.Start(); }
+    // Does not throw: a thread that cannot be started ends the download.
+    public void Start()
+    {
+        try { Launch(thread); }
+        catch (Exception e) { Incoming.NotStarted(e.Message); }
+    }
 
     public void Stop()
     {

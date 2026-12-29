@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using ClipPlugin;
 
 static partial class Tests
@@ -113,6 +115,10 @@ static partial class Tests
             BadNames(Sub(folder, "bad"));
             ImpossibleNames(Sub(folder, "impossible"));
             LongFinalName(Sub(folder, "long"));
+            LongPartName(Sub(folder, "long-part"));
+            OneFileBlocked(Sub(folder, "blocked"));
+            TimeOnTheOpenFile(Sub(folder, "time"));
+            ThreadThatDoesNotStart();
             NoDialogThere();
             BrokenFiles(Sub(folder, "broken"));
             Pausing(Sub(folder, "pause"), Sub(folder, "pause-to"));
@@ -242,6 +248,93 @@ static partial class Tests
                 && p.Failed.SequenceEqual(new[] { stem + ".bin" }) && File.Exists(Path.Combine(to, "after.bin"))
                 && !Names(to).Any(n => n.EndsWith(".part", StringComparison.Ordinal)));
         }
+    }
+
+    static void OneFile(Incoming incoming, string name, long ticks = 0)
+    {
+        Line(incoming, "file\t10\t" + ticks + "\t" + name);
+        Bytes(incoming, 10);
+        Line(incoming, "end");
+    }
+
+    // The name fits into the folder, with ".part" it does not.
+    static void LongPartName(string to)
+    {
+        string name = new string('z', 259 - to.Length - 1 - ".bin".Length) + ".bin";
+        using (Incoming incoming = Receiving(to, 2, 20))
+        {
+            Line(incoming, "file\t10\t0\t" + name);
+            Check("name too long for the part: another name for it", Names(to).SequenceEqual(new[] { "download.part" }));
+            Bytes(incoming, 10);
+            Line(incoming, "end");
+            OneFile(incoming, "after.bin");
+            Line(incoming, "done");
+            Check("name too long for the part: the file arrives", incoming.Progress.State == DownloadState.Done
+                && incoming.Progress.Failed.Count == 0 && Names(to).SequenceEqual(new[] { "after.bin", name }));
+        }
+    }
+
+    // The first file cannot be moved or deleted, as if a virus scanner kept it. The folder takes others.
+    static void OneFileBlocked(string to)
+    {
+        string part = Path.Combine(to, "blocked.bin.part");
+        SecurityIdentifier user = WindowsIdentity.GetCurrent().User;
+        var noDelete = new FileSystemAccessRule(user, FileSystemRights.Delete, AccessControlType.Deny);
+        var noDeleteInside = new FileSystemAccessRule(user, FileSystemRights.DeleteSubdirectoriesAndFiles, AccessControlType.Deny);
+        DirectorySecurity folder = Directory.GetAccessControl(to);
+        folder.AddAccessRule(noDeleteInside);
+        Directory.SetAccessControl(to, folder);
+        try
+        {
+            using (Incoming incoming = Receiving(to, 2, 20))
+            {
+                Line(incoming, "file\t10\t0\tblocked.bin");
+                FileSecurity file = File.GetAccessControl(part);
+                file.AddAccessRule(noDelete);
+                File.SetAccessControl(part, file);
+                Bytes(incoming, 10);
+                Line(incoming, "end");
+                OneFile(incoming, "after.bin");
+                Line(incoming, "done");
+                DownloadProgress p = incoming.Progress;
+                Check("blocked: only that file fails", p.State == DownloadState.Done && p.Failed.SequenceEqual(new[] { "blocked.bin" }));
+                Check("blocked: the next one arrives, nothing else is left", Names(to).SequenceEqual(new[] { "after.bin", "blocked.bin.part" }));
+            }
+        }
+        finally
+        {
+            // Or the folder of the tests could not be deleted.
+            folder = Directory.GetAccessControl(to);
+            folder.RemoveAccessRule(noDeleteInside);
+            Directory.SetAccessControl(to, folder);
+        }
+    }
+
+    // Read-only, the file refuses a time that is set by its path, as while a virus scanner has it open.
+    static void TimeOnTheOpenFile(string to)
+    {
+        var time = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        string file = Path.Combine(to, "a.bin");
+        using (Incoming incoming = Receiving(to, 1, 10))
+        {
+            Line(incoming, "file\t10\t" + time.Ticks + "\ta.bin");
+            Bytes(incoming, 10);
+            File.SetAttributes(file + ".part", FileAttributes.ReadOnly);
+            Line(incoming, "end");
+            Line(incoming, "done");
+            Check("time: set before the file is closed", File.Exists(file) && File.GetLastWriteTimeUtc(file) == time);
+        }
+        foreach (string left in Directory.GetFiles(to)) File.SetAttributes(left, FileAttributes.Normal);
+    }
+
+    static void ThreadThatDoesNotStart()
+    {
+        var download = new Download(() => 0) { Launch = t => { throw new OutOfMemoryException("No memory."); } };
+        download.Start();
+        DownloadProgress p = download.Progress;
+        Check("thread: one that does not start ends the download", p.State == DownloadState.NotStarted && p.Error == "No memory.");
+        download.Stop();
+        Check("thread: the state stays", download.Progress.State == DownloadState.NotStarted);
     }
 
     static void NoDialogThere()

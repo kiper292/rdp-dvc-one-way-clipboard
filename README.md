@@ -109,16 +109,18 @@ ones are on the remote PC again.
 - Nothing is overwritten. If `name.ext` is taken, the file is saved as `name (2).ext`, then `name (3).ext`.
 - Each file keeps the time of its last change.
 - To stop a download, press cancel in the copy window or choose `Cancel download` in the tray menu.
-- A file that arrives is first called `name.ext.part`, already with its full size. After a cancel, an error or
-  a lost connection it is deleted, and the finished files stay. A download cannot be resumed: start it again.
-  If `clip-receiver.exe` is killed, or the remote PC loses power, a `.part` file can stay behind; you may
+- A file that arrives is first called `name.ext.part`, or `download.part` if that name would be too long for
+  the folder, already with its full size. After a cancel, an error or a lost connection it is deleted, and the
+  finished files stay. A download cannot be resumed: start it again. A `.part` file can stay behind if
+  `clip-receiver.exe` is killed, if the remote PC loses power, if another program holds the file, or if you
+  choose `Exit` or sign off while the folder's disk or network does not answer for about 3 seconds. You may
   delete it.
 - While paused, the transfer stops; at most 1 MiB that is already under way still arrives.
 - Text copies go on during a download, also while it is paused or a dialog is open.
-- A file that cannot be copied, for example because another program has locked it, is skipped. So is a file
-  whose name is too long for the folder, or is one that Windows keeps for a device, such as `CON`, and a
-  file on the main PC whose full path, with its folders, has 260 characters or more. A message at the end names
-  such files, the first ten if there are more.
+- A file that cannot be copied, for example because another program has locked it, or because it is too big for
+  the disk's file system, is skipped. So is a file whose name is too long for the folder, or is one that
+  Windows keeps for a device, such as `CON`, and a file on the main PC whose full path, with its folders, has
+  260 characters or more. A message at the end names such files, the first ten if there are more.
 - If the disk is full, or you may not write to the folder, the download stops:
   `The files could not be saved:` with the reason, and on a new line `Finished files were kept.`
 - `The file window could not be shown on the main PC.` means that the Open dialog failed there. The reason is
@@ -169,6 +171,7 @@ directions and is separate from this program.
 - If the icon stays grey in an RDP session, check that you registered the plugin and connected again
   afterwards. If the plugin fails to start, it writes the reason to `%LOCALAPPDATA%\clip-plugin.log` on the
   main PC. The first unexpected error of the clipboard while it runs goes there too, without the copied text.
+  A copy that mstsc refuses while the connection is open counts as such an error: copy the text again.
   A copy that is lost with the connection, or skipped because another program holds the clipboard, leaves no
   trace there.
 - Errors of downloading files on the main PC have their own log, `%LOCALAPPDATA%\clip-plugin-files.log`, next

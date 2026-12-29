@@ -201,11 +201,13 @@ namespace ClipPlugin
         readonly Channels channels;
         readonly ClipSender sender;
         readonly Stopwatch clock;
-        readonly Action<Exception> failed;
+        readonly Action<Exception> textFailed, filesFailed;
 
-        internal Plugin(Channels channels, ClipSender sender, Stopwatch clock, Action<Exception> failed)
+        internal Plugin(Channels channels, ClipSender sender, Stopwatch clock, Action<Exception> textFailed,
+            Action<Exception> filesFailed)
         {
-            this.failed = failed;
+            this.textFailed = textFailed;
+            this.filesFailed = filesFailed;
             this.channels = channels;
             this.sender = sender;
             this.clock = clock;
@@ -225,9 +227,9 @@ namespace ClipPlugin
             {
                 IWTSListener listener;
                 Marshal.ThrowExceptionForHR(manager.CreateListener(
-                    FileFrame.ChannelName, 0, new FileListener(clock, failed), out listener));
+                    FileFrame.ChannelName, 0, new FileListener(clock, filesFailed), out listener));
             }
-            catch (Exception e) { failed(e); }
+            catch (Exception e) { filesFailed(e); }
             return result;
         }
 
@@ -242,7 +244,7 @@ namespace ClipPlugin
             callback = null;
             try
             {
-                callback = new ChannelCallback(channel, channels, sender, clock);
+                callback = new ChannelCallback(channel, channels, sender, clock, textFailed);
                 accept = true;
                 return Com.Ok;
             }
@@ -259,15 +261,20 @@ namespace ClipPlugin
         readonly ClipSender sender;
         readonly Stopwatch clock;
         internal readonly ReplyQueue Replies = new ReplyQueue();
+        readonly Action<Exception> failed;
+        readonly ManualResetEventSlim closed = new ManualResetEventSlim();
         int answering;                          // 1: an answer to a beat is queued
+        int lost;                               // id of the copy that mstsc has refused; the writer's
         const uint MessageLimit = 4000;         // in bytes; no line of the receiver is as long
 
-        internal ChannelCallback(IWTSVirtualChannel channel, Channels channels, ClipSender sender, Stopwatch clock)
+        internal ChannelCallback(IWTSVirtualChannel channel, Channels channels, ClipSender sender, Stopwatch clock,
+            Action<Exception> failed)
         {
             this.channel = channel;
             this.channels = channels;
             this.sender = sender;
             this.clock = clock;
+            this.failed = failed;
         }
 
         public int OnDataReceived(uint size, IntPtr buffer)
@@ -290,6 +297,7 @@ namespace ClipPlugin
         {
             try
             {
+                closed.Set();
                 channels.Drop(this);
                 return Com.Ok;
             }
@@ -298,7 +306,29 @@ namespace ClipPlugin
 
         void Reply(string line)
         {
-            Replies.Add(() => Write(line));
+            Replies.Add(() => Send(line));
+        }
+
+        // The rest of a copy is of no use once a part of it was refused. Only the log can tell of it.
+        void Send(string line)
+        {
+            int id, seq, total;
+            string text;
+            bool chunk = ClipFrame.TryParse(line, out id, out seq, out total, out text);
+            if (chunk && id == lost) return;
+            try { Write(line); }
+            catch (Exception e)
+            {
+                if (chunk) lost = id;
+                if (Com.IsGone(e.HResult))
+                {
+                    channels.Drop(this);        // mstsc was killed: OnClose will not come
+                    return;
+                }
+                sender.Forget();                // copied again, it is sent again
+                // A connection that ends is no error, but its writes can fail before OnClose comes.
+                if (!closed.Wait(1000)) failed(e);
+            }
         }
 
         // At most one answer waits, however many beats come: a program in the remote session can send
@@ -328,7 +358,7 @@ namespace ClipPlugin
             try
             {
                 Marshal.Copy(data, 0, buffer, data.Length);
-                channel.Write((uint)data.Length, buffer, IntPtr.Zero);
+                Marshal.ThrowExceptionForHR(channel.Write((uint)data.Length, buffer, IntPtr.Zero));
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
@@ -340,11 +370,13 @@ namespace ClipPlugin
         readonly Channels channels;
         readonly ClipSender sender;
         readonly Stopwatch clock;
-        readonly Action<Exception> failed;
+        readonly Action<Exception> textFailed, filesFailed;
 
-        internal Factory(Channels channels, ClipSender sender, Stopwatch clock, Action<Exception> failed)
+        internal Factory(Channels channels, ClipSender sender, Stopwatch clock, Action<Exception> textFailed,
+            Action<Exception> filesFailed)
         {
-            this.failed = failed;
+            this.textFailed = textFailed;
+            this.filesFailed = filesFailed;
             this.channels = channels;
             this.sender = sender;
             this.clock = clock;
@@ -356,7 +388,7 @@ namespace ClipPlugin
             try
             {
                 if (outer != IntPtr.Zero) return unchecked((int)0x80040110);    // CLASS_E_NOAGGREGATION
-                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, sender, clock, failed));
+                IntPtr unknown = Marshal.GetIUnknownForObject(new Plugin(channels, sender, clock, textFailed, filesFailed));
                 try { return Marshal.QueryInterface(unknown, ref iid, out instance); }
                 finally { Marshal.Release(unknown); }
             }
@@ -370,6 +402,14 @@ namespace ClipPlugin
     {
         public const int Ok = 0;
         public const int Fail = unchecked((int)0x80004005);     // E_FAIL
+
+        // Whether a call failed because the other process is not there any more.
+        public static bool IsGone(int result)
+        {
+            return result == unchecked((int)0x800706BA)         // RPC_S_SERVER_UNAVAILABLE
+                || result == unchecked((int)0x800706BE)         // RPC_S_CALL_FAILED
+                || result == unchecked((int)0x80010108);        // RPC_E_DISCONNECTED
+        }
 
         [DllImport("ole32.dll")]
         public static extern int CoRegisterClassObject(ref Guid clsid,
@@ -476,16 +516,18 @@ namespace ClipPlugin
             // Files have a log of their own: theirs must not take the place of a later one of the clipboard.
             Action<Exception> filesFailed = FirstTo(Path.Combine(Path.GetDirectoryName(log), "clip-plugin-files.log"));
             Picker.Failed = filesFailed;
+            Action<Exception> textFailed = FirstTo(log);
             // Before mstsc is served: a plugin that cannot watch must not look as if it worked.
             using (new ClipboardWatcher(text =>
             {
                 long now = clock.ElapsedMilliseconds;
                 channels.Broadcast(sender.Plan(text, now), now);
-            }, FirstTo(log)))
+            }, textFailed))
             {
                 int cookie;
                 // local server, for many clients, suspended until resumed
-                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid, new Factory(channels, sender, clock, filesFailed), 4, 1 | 4, out cookie));
+                Marshal.ThrowExceptionForHR(Com.CoRegisterClassObject(ref clsid,
+                    new Factory(channels, sender, clock, textFailed, filesFailed), 4, 1 | 4, out cookie));
                 Marshal.ThrowExceptionForHR(Com.CoResumeClassObjects());
                 WhileNeeded(channels, clock);
                 Com.CoRevokeClassObject(cookie);

@@ -27,6 +27,32 @@ static partial class Tests
         public int Close() { return 0; }
     }
 
+    // Refuses the write with this number, counted from 1. That one waits until Open is set.
+    class RefusingChannel : IWTSVirtualChannel
+    {
+        public readonly ManualResetEventSlim Open = new ManualResetEventSlim();
+        public readonly List<string> Taken = new List<string>();
+        public int Refuse, With = unchecked((int)0x80004005);       // E_FAIL
+        int writes;
+
+        public int Write(uint size, IntPtr buffer, IntPtr reserved)
+        {
+            if (Interlocked.Increment(ref writes) == Refuse)
+            {
+                Open.Wait(5000);
+                return With;
+            }
+            byte[] data = new byte[size];
+            Marshal.Copy(buffer, data, 0, data.Length);
+            lock (Taken) Taken.Add(Encoding.UTF8.GetString(data));
+            return 0;
+        }
+
+        public int Close() { return 0; }
+
+        public string All { get { lock (Taken) return string.Join(",", Taken); } }
+    }
+
     static int Say(ChannelCallback callback, string line)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(line);
@@ -42,7 +68,7 @@ static partial class Tests
     static void ReplyTests()
     {
         var slow = new SlowChannel();
-        var callback = new ChannelCallback(slow, new Channels(), new ClipSender(), Stopwatch.StartNew());
+        var callback = new ChannelCallback(slow, new Channels(), new ClipSender(), Stopwatch.StartNew(), e => { });
         Say(callback, "beat");
         bool waits = slow.Waiting.Wait(2000);
         for (int i = 0; i < 1000; i++) Say(callback, "beat");
@@ -86,9 +112,53 @@ static partial class Tests
         }
     }
 
+    // mstsc refuses the second of three chunks. The next copy already waits behind them.
+    static void RefusedTests()
+    {
+        foreach (bool closes in new[] { false, true })
+        {
+            string where = closes ? "refused as the channel closes: " : "refused: ";
+            var channels = new Channels();
+            var sender = new ClipSender();
+            var channel = new RefusingChannel { Refuse = 2 };
+            int logged = 0;
+            var callback = new ChannelCallback(channel, channels, sender, Stopwatch.StartNew(), e => Interlocked.Increment(ref logged));
+            Say(callback, "hello\t1");
+            sender.Plan("same", 0);
+            channels.Broadcast(new[] { "clip\t1\t1\t3\ta", "clip\t1\t2\t3\tb", "clip\t1\t3\t3\tc", "clip\t2\t1\t1\td" }, 0);
+            if (closes) callback.OnClose();
+            channel.Open.Set();
+            Within(5000, () => channel.All.EndsWith("d", StringComparison.Ordinal));
+            Check(where + "the rest of that copy is not sent, the next copy is",
+                channel.All == "clip\t1\t1\t3\ta,clip\t2\t1\t1\td");
+            Check(where + (closes ? "not logged" : "logged"), logged == (closes ? 0 : 1));
+            Check(where + "the text copied again is sent again", sender.Plan("same", 1).Count == 1);
+        }
+
+        // What COM says of an mstsc that was killed: OnClose never comes.
+        foreach (int code in new[] { unchecked((int)0x800706BA), unchecked((int)0x800706BE), unchecked((int)0x80010108) })
+        {
+            var channels = new Channels();
+            var sender = new ClipSender();
+            var channel = new RefusingChannel { Refuse = 1, With = code };
+            int logged = 0;
+            var callback = new ChannelCallback(channel, channels, sender, Stopwatch.StartNew(), e => Interlocked.Increment(ref logged));
+            Say(callback, "hello\t1");
+            sender.Plan("same", 0);
+            channels.Broadcast(new[] { "clip\t1\t1\t1\ta" }, 0);
+            channel.Open.Set();
+            string where = "mstsc killed, 0x" + code.ToString("X8") + ": ";
+            Check(where + "the channel is dropped", Within(2000, () => channels.Live(0) == 0));
+            Thread.Sleep(1200);         // a closed channel is waited for this long before the log
+            Check(where + "not logged", logged == 0);
+            Check(where + "a repeat for the others is still one", sender.Plan("same", 1).Count == 0);
+        }
+    }
+
     static void PluginTests()
     {
         ReplyTests();
+        RefusedTests();
         using (Process own = Process.GetCurrentProcess())
             Check("needed: only by the mstsc of this session", ClipPlugin.Program.Running(own.ProcessName, own.SessionId)
                 && !ClipPlugin.Program.Running(own.ProcessName, own.SessionId + 1000));
@@ -130,7 +200,7 @@ static partial class Tests
         Check("channels: dropped", channels.Live(60002) == 0);
 
         var sender = new ClipSender();
-        var callback = new ChannelCallback(null, channels, sender, Stopwatch.StartNew());
+        var callback = new ChannelCallback(null, channels, sender, Stopwatch.StartNew(), e => { });
         sender.Plan("t", 0);
         IntPtr data = Marshal.StringToHGlobalAnsi("hello\t1");
         try { callback.OnDataReceived(7, data); }

@@ -4,11 +4,13 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 // Those after Receiving end a download and never change.
-enum DownloadState { Asking, Picked, Receiving, Done, Nothing, Busy, Cancelled, NoChannel, Lost, DiskError, NoDialog }
+enum DownloadState { Asking, Picked, Receiving, Done, Nothing, Busy, Cancelled, NoChannel, Lost, DiskError, NoDialog, NotStarted }
 
 class DownloadProgress
 {
@@ -16,7 +18,7 @@ class DownloadProgress
     public long Files, FilesDone, Bytes, BytesDone;     // done: also of the files that failed
     public string Name;                                 // of the file that came last
     public IList<string> Failed;                        // names
-    public string Error;                                // of a DiskError
+    public string Error;                                // of a DiskError or NotStarted
 }
 
 // Received belongs to the reading thread, Opened, Tick and Dead to the one that writes, the rest may
@@ -25,6 +27,12 @@ class Incoming : IDisposable
 {
     const long BeatEvery = 10000, DeadAfter = 30000;
     const int Tries = 10, TryAfter = 100;       // a virus scanner may hold a new file for a moment
+    const int MaxPath = 259;                    // of a file, in characters
+
+    [DllImport("kernel32.dll")]
+    static extern bool SetFileTime(SafeFileHandle file, IntPtr created, IntPtr read, ref long written);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceEx(string folder, out ulong free, IntPtr total, IntPtr allFree);
 
     readonly Func<long> clock;
 
@@ -139,6 +147,17 @@ class Incoming : IDisposable
         }
     }
 
+    // The download's thread could not be started.
+    public void NotStarted(string why)
+    {
+        lock (gate)
+        {
+            if (state > DownloadState.Receiving) return;
+            state = DownloadState.NotStarted;
+            error = why;
+        }
+    }
+
     // No acknowledgement is given, so the sender stops within its window.
     public bool Paused
     {
@@ -248,7 +267,11 @@ class Incoming : IDisposable
         try { Create(); }
         catch (PathTooLongException) { }
         catch (NotSupportedException) { }
-        catch (Exception e) { DiskFailed(e); }
+        catch (Exception e)
+        {
+            Discard();
+            if (!Takes(size)) DiskFailed(e);
+        }
     }
 
     // A name and nothing else: what comes must land in the folder.
@@ -290,6 +313,8 @@ class Incoming : IDisposable
         while (file == null)
         {
             string path = Free(fileName, ".part");
+            // Only ".part" is too much: the file itself can be had.
+            if (path.Length > MaxPath && Path.Combine(folder, fileName).Length <= MaxPath) path = Free("download", ".part");
             // A buffer of 1 byte: none, so that a write fails where it is made.
             try { file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1); }
             catch (IOException)
@@ -300,6 +325,23 @@ class Incoming : IDisposable
             part = path;
         }
         file.SetLength(size);
+    }
+
+    // Whether the folder still takes a file of this length. Then an error was one file's, not the disk's.
+    bool Takes(long length)
+    {
+        try
+        {
+            ulong free;
+            // The \ at the end is needed for a network folder.
+            if (!GetDiskFreeSpaceEx(folder.TrimEnd('\\') + "\\", out free, IntPtr.Zero, IntPtr.Zero) || free < (ulong)length)
+                return false;
+            using (var probe = new FileStream(Path.Combine(folder, Path.GetRandomFileName()), FileMode.CreateNew,
+                FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+                probe.WriteByte(0);
+            return true;
+        }
+        catch (Exception) { return false; }
     }
 
     // The first of "stem.ext", "stem (2).ext" and so on that nothing in the folder has.
@@ -324,10 +366,10 @@ class Incoming : IDisposable
         }
         try
         {
-            file.Dispose();
-            file = null;
             if (Over) return;
             SetTime();
+            file.Dispose();
+            file = null;
             if (!Move()) return;
         }
         // The free name can be longer than that of the part was.
@@ -343,7 +385,9 @@ class Incoming : IDisposable
         }
         catch (Exception e)
         {
-            DiskFailed(e);
+            Discard();
+            if (Takes(0)) Fail();
+            else DiskFailed(e);
             return;
         }
         part = null;
@@ -351,10 +395,15 @@ class Incoming : IDisposable
         lock (gate) filesDone++;
     }
 
-    // A time that makes no sense, or that the disk cannot hold, is left as it is.
+    // On the open file: once it is closed, a virus scanner may hold it. A time that makes no sense, or
+    // that the disk cannot hold, is left as it is.
     void SetTime()
     {
-        try { File.SetLastWriteTimeUtc(part, new DateTime(time, DateTimeKind.Utc)); }
+        try
+        {
+            long written = new DateTime(time, DateTimeKind.Utc).ToFileTimeUtc();
+            SetFileTime(file.SafeFileHandle, IntPtr.Zero, IntPtr.Zero, ref written);
+        }
         catch (Exception) { }
     }
 

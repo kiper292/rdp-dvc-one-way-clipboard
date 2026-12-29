@@ -22,6 +22,7 @@ static class Messages
                 return connected ? "The main PC does not offer files. Update clip-plugin.exe there and connect again."
                     : "The main PC is not connected. Try again once the icon is blue.";
             case DownloadState.Lost: return "The connection to the main PC was lost. Finished files were kept.";
+            case DownloadState.NotStarted: return "The download could not be started: " + p.Error;
             case DownloadState.DiskError:
                 return "The files could not be saved: " + p.Error + "\nFinished files were kept.";
             case DownloadState.Done:

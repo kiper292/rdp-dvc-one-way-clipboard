@@ -77,6 +77,7 @@ static partial class Tests
         Check("message: disk", Message(DownloadState.DiskError, "Disk full.") == "The files could not be saved: Disk full.\nFinished files were kept.");
         Check("message: no dialog", Message(DownloadState.NoDialog)
             == "The file window could not be shown on the main PC.");
+        Check("message: not started", Message(DownloadState.NotStarted, "No memory.") == "The download could not be started: No memory.");
         Check("message: failed files", Message(DownloadState.Done, null, "a.txt", "b.txt")
             == "These files could not be copied:\na.txt\nb.txt");
         string[] names = Enumerable.Range(1, 13).Select(i => "f" + i).ToArray();
