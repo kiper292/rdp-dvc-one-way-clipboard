@@ -81,17 +81,25 @@ namespace ClipPlugin
         readonly Queue<Action> writes = new Queue<Action>();    // also the lock
         bool writing;                                           // a thread is at work on them
 
+        internal Action<ThreadStart> Start = run =>
+        {
+            Thread writer = new Thread(run) { IsBackground = true };
+            writer.SetApartmentState(ApartmentState.MTA);
+            writer.Start();
+        };
+
+        // Throws if no thread can be started. Nothing is queued then, and the next call tries again.
         public void Add(Action write)
         {
             lock (writes)
             {
+                if (!writing)
+                {
+                    Start(Run);         // it waits for the lock
+                    writing = true;
+                }
                 writes.Enqueue(write);
-                if (writing) return;
-                writing = true;
             }
-            Thread writer = new Thread(Run) { IsBackground = true };
-            writer.SetApartmentState(ApartmentState.MTA);
-            writer.Start();
         }
 
         void Run()
@@ -250,7 +258,8 @@ namespace ClipPlugin
         readonly Channels channels;
         readonly ClipSender sender;
         readonly Stopwatch clock;
-        readonly ReplyQueue replies = new ReplyQueue();
+        internal readonly ReplyQueue Replies = new ReplyQueue();
+        int answering;                          // 1: an answer to a beat is queued
         const uint MessageLimit = 4000;         // in bytes; no line of the receiver is as long
 
         internal ChannelCallback(IWTSVirtualChannel channel, Channels channels, ClipSender sender, Stopwatch clock)
@@ -271,7 +280,7 @@ namespace ClipPlugin
                 string line = Encoding.UTF8.GetString(data);
                 // A receiver that is new here may not have the last text: copied again, it is sent again.
                 if (channels.Heard(this, Reply, clock.ElapsedMilliseconds)) sender.Forget();
-                if (line == "beat") Reply("beat");
+                if (line == "beat") Answer();
                 return Com.Ok;
             }
             catch (Exception) { return Com.Fail; }
@@ -289,7 +298,27 @@ namespace ClipPlugin
 
         void Reply(string line)
         {
-            replies.Add(() => Write(line));
+            Replies.Add(() => Write(line));
+        }
+
+        // At most one answer waits, however many beats come: a program in the remote session can send
+        // them faster than they are answered.
+        void Answer()
+        {
+            if (Interlocked.Exchange(ref answering, 1) == 1) return;
+            try
+            {
+                Replies.Add(() =>
+                {
+                    Interlocked.Exchange(ref answering, 0);     // it answers all that have come
+                    Write("beat");
+                });
+            }
+            catch (Exception)
+            {
+                Interlocked.Exchange(ref answering, 0);
+                throw;
+            }
         }
 
         void Write(string line)
@@ -493,9 +522,16 @@ namespace ClipPlugin
         static bool Unused(Channels channels, long now)
         {
             if (channels.Live(now) > 0) return false;
-            Process[] found = Process.GetProcessesByName("mstsc");
-            foreach (Process p in found) p.Dispose();
-            return found.Length == 0;
+            using (Process own = Process.GetCurrentProcess()) return !Running("mstsc", own.SessionId);
+        }
+
+        // In that Windows session only: the mstsc of another user is not served by us.
+        internal static bool Running(string name, int session)
+        {
+            bool any = false;
+            foreach (Process p in Process.GetProcessesByName(name))
+                using (p) any |= p.SessionId == session;
+            return any;
         }
     }
 }

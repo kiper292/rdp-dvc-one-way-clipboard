@@ -36,11 +36,11 @@ static partial class Tests
     static void TrayTests()
     {
         var at = new DateTime(2026, 12, 28, 14, 32, 7);
-        Check("status: connection", Status.Connection(true) == "connected" && Status.Connection(false) == "not connected");
-        Check("status: no copy", Status.Copy(LastCopy.None, at) == "no copy yet");
-        Check("status: a copy", Status.Copy(LastCopy.Set, at) == "last copy: 14:32:07");
-        Check("status: too large", Status.Copy(LastCopy.TooBig, at) == "last copy too large (14:32:07)");
-        Check("status: not set", Status.Copy(LastCopy.Failed, at) == "last copy could not be set (14:32:07)");
+        Check("status: connection", Status.Connection(true) == "Connected" && Status.Connection(false) == "Not connected");
+        Check("status: no copy", Status.Copy(LastCopy.None, at) == "No copy yet");
+        Check("status: a copy", Status.Copy(LastCopy.Set, at) == "Last copy: 14:32:07");
+        Check("status: too large", Status.Copy(LastCopy.TooBig, at) == "Last copy too large (14:32:07)");
+        Check("status: not set", Status.Copy(LastCopy.Failed, at) == "Last copy could not be set (14:32:07)");
 
         MessageTests();
         DownloadItemTests();
@@ -59,7 +59,7 @@ static partial class Tests
 
     static string Message(DownloadState state, string error = null, params string[] failed)
     {
-        return Messages.For(new DownloadProgress { State = state, Error = error, Failed = new List<string>(failed) });
+        return Messages.For(new DownloadProgress { State = state, Error = error, Failed = new List<string>(failed) }, true);
     }
 
     static void MessageTests()
@@ -69,6 +69,8 @@ static partial class Tests
         Check("message: busy", Message(DownloadState.Busy) == "A file window is already open on the main PC.");
         Check("message: no channel", Message(DownloadState.NoChannel)
             == "The main PC does not offer files. Update clip-plugin.exe there and connect again.");
+        Check("message: no channel and not connected", Messages.For(new DownloadProgress { State = DownloadState.NoChannel }, false)
+            == "The main PC is not connected. Try again once the icon is blue.");
         Check("message: lost", Message(DownloadState.Lost)
             == "The connection to the main PC was lost. Finished files were kept.");
         Check("message: disk", Message(DownloadState.DiskError, "Disk full.") == "The files could not be saved: Disk full.\nFinished files were kept.");
@@ -90,11 +92,11 @@ static partial class Tests
             string where = connected ? "connected" : "not connected";
             bool enabled;
             string text = Status.Download(connected, false, false, out enabled);
-            Check("item " + where + ": download", text == "Download file\u2026" && enabled == connected);
+            Check("item " + where + ": download", text == "Download files\u2026" && enabled == connected);
             text = Status.Download(connected, true, true, out enabled);
             Check("item " + where + ": cancel a running one", text == "Cancel download" && enabled);
             text = Status.Download(connected, true, false, out enabled);
-            Check("item " + where + ": greyed at the end message", text == "Download file\u2026" && !enabled);
+            Check("item " + where + ": greyed at the end message", text == "Download files\u2026" && !enabled);
         }
     }
 

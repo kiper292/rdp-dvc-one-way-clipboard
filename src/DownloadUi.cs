@@ -11,15 +11,16 @@ static class Messages
 {
     const int Names = 10;
 
-    // What to say at the end of a download. Null: say nothing.
-    public static string For(DownloadProgress p)
+    // What to say at the end of a download. Null: say nothing. connected: text gets through.
+    public static string For(DownloadProgress p, bool connected)
     {
         switch (p.State)
         {
             case DownloadState.Busy: return "A file window is already open on the main PC.";
             case DownloadState.NoDialog: return "The file window could not be shown on the main PC.";
             case DownloadState.NoChannel:
-                return "The main PC does not offer files. Update clip-plugin.exe there and connect again.";
+                return connected ? "The main PC does not offer files. Update clip-plugin.exe there and connect again."
+                    : "The main PC is not connected. Try again once the icon is blue.";
             case DownloadState.Lost: return "The connection to the main PC was lost. Finished files were kept.";
             case DownloadState.DiskError:
                 return "The files could not be saved: " + p.Error + "\nFinished files were kept.";
@@ -37,6 +38,7 @@ static class Messages
 // their own, in which the timer goes on: all but the first call of a tick returns at once.
 class DownloadUi : IDisposable
 {
+    readonly Func<bool> connected;
     readonly Func<long> clock;
     readonly Timer timer = new Timer { Interval = 100 };
 
@@ -48,8 +50,9 @@ class DownloadUi : IDisposable
     bool choosing, unwanted;        // the folder dialog is up; it was cancelled from the menu
     Action exit;                    // to run once no dialog of ours is open
 
-    public DownloadUi(Func<long> clock)
+    public DownloadUi(Func<bool> connected, Func<long> clock)
     {
+        this.connected = connected;
         this.clock = clock;
         timer.Tick += (s, e) => Tick();
         SystemEvents.SessionEnded += OnSessionEnded;
@@ -192,7 +195,7 @@ class DownloadUi : IDisposable
         download.Stop();        // its thread may still be deleting the unfinished file
         try
         {
-            string text = Messages.For(p);
+            string text = Messages.For(p, connected());
             if (text != null && exit == null) Tell(text);
         }
         // Also if it cannot be shown: else no other download could start.
@@ -215,7 +218,7 @@ class DownloadUi : IDisposable
     static void Tell(string text)
     {
         using (Form owner = Owner())
-            MessageBox.Show(owner, text, "Download file", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(owner, text, "Download files", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     // An owner that is on top brings the dialog in front of other windows.

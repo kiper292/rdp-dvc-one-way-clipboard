@@ -21,7 +21,7 @@ namespace ClipPlugin
         bool gone;                          // a write of Run's thread failed; that thread only
 
         // Beats are answered beside Run: it may wait for the disk longer than the receiver waits for us.
-        readonly ReplyQueue replies = new ReplyQueue();
+        internal readonly ReplyQueue Replies = new ReplyQueue();
         readonly object writing = new object();     // one write at a time; taken before gate, never inside it
 
         readonly object gate = new object();    // for all below
@@ -104,9 +104,9 @@ namespace ClipPlugin
         void QueueAnswer()
         {
             if (!beat || !running || over || answering) return;
+            Replies.Add(Answer);        // it waits for gate; if this throws, the beat is still to be answered
             beat = false;
             answering = true;
-            replies.Add(Answer);
         }
 
         // On the queue's thread.

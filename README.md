@@ -35,10 +35,10 @@ The icon is a clipboard with a white arrow down.
 
 Click the icon to open the menu:
 
-- `connected` or `not connected`.
-- `no copy yet`, or what became of the last copy, with the time: `last copy: 14:32:07`,
-  `last copy too large (14:32:07)` or `last copy could not be set (14:32:07)`.
-- `Download file…` fetches files from the main PC. It is greyed out while not connected.
+- `Connected` or `Not connected`.
+- `No copy yet`, or what became of the last copy, with the time: `Last copy: 14:32:07`,
+  `Last copy too large (14:32:07)` or `Last copy could not be set (14:32:07)`.
+- `Download files…` fetches files from the main PC. It is greyed out while not connected.
 - While a download is running, that item reads `Cancel download` instead. It stops the download and closes
   its progress or folder window, also while the Open dialog is up on the main PC, which closes too. While the
   message at the end of a download is open, the item is greyed out until you have answered it.
@@ -49,27 +49,29 @@ Click the icon to open the menu:
 You need 64-bit Windows with .NET Framework 4.8 on both PCs, and you connect with mstsc, the Remote Desktop
 Connection program of Windows.
 
-### 1. Build, on the remote PC
+### 1. Get the two programs
+
+Download the zip of the latest [release](https://github.com/kiper292/rdp-dvc-one-way-clipboard/releases) and
+unpack it. `clip-receiver.exe` is for the remote PC and `clip-plugin.exe` for the main PC.
+
+Or build them from the source, on either PC. The compiler is part of Windows, and the two programs are then in
+the folder `bin`:
 
 ```
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The compiler is part of Windows. The result is `bin\clip-receiver.exe` for the remote PC and
-`bin\clip-plugin.exe` for the main PC.
-The same build also works on the main PC, so `bin\clip-plugin.exe` can be taken from there.
-
 ### 2. Main PC
 
-1. Copy `bin\clip-plugin.exe` to a permanent folder. It needs no other file.
+1. Copy `clip-plugin.exe` to a permanent folder. It needs no other file.
 2. In that folder, run `.\clip-plugin.exe register`. It shows nothing when it succeeds.
 3. Close all mstsc windows and connect again. Do not start mstsc as administrator: it would not find the
    plugin.
 
 ### 3. Remote PC
 
-1. In the RDP session, start `bin\clip-receiver.exe`. The icon should turn blue within a few seconds.
-   Windows may hide it behind the `^` arrow; drag it out to keep it visible.
+1. In the RDP session, put `clip-receiver.exe` in a permanent folder and start it. The icon should turn blue
+   within a few seconds. Windows may hide it behind the `^` arrow; drag it out to keep it visible.
 2. Copy a text on the main PC and paste it on the remote PC.
 3. To start it at every logon, press Win+R, open `shell:startup` and put a shortcut to
    `clip-receiver.exe` there.
@@ -78,22 +80,23 @@ The same build also works on the main PC, so `bin\clip-plugin.exe` can be taken 
 
 Do it in this order:
 
-1. **Remote PC:** choose `Exit` in the tray menu, because Windows locks a running program. Then build.
+1. **Remote PC:** choose `Exit` in the tray menu, because Windows locks a running program. Then
+   replace `clip-receiver.exe`, or build.
 2. **Main PC:** close all mstsc windows and wait until `clip-plugin.exe` is gone from Task Manager, a little
    over a minute at most. Until then Windows locks the file. Then replace it. If you move it, run
    `.\clip-plugin.exe register` again in the new folder.
-3. **Remote PC:** connect again and start `bin\clip-receiver.exe`. If you moved the folder, update the
+3. **Remote PC:** connect again and start `clip-receiver.exe`. If you moved the folder, update the
    shortcut.
 
 Downloading files needs a current version of **both** programs. With an old `clip-plugin.exe` on the main PC,
-text goes on working, and `Download file…` says that you have to update it.
+text goes on working, and `Download files…` says that you have to update it.
 
 ## Download files
 
 You start on the remote PC. The first dialog then **comes on the main PC**, not where you clicked. The next
 ones are on the remote PC again.
 
-1. **Remote PC:** click the tray icon and choose `Download file…`.
+1. **Remote PC:** click the tray icon and choose `Download files…`.
 2. **Main PC:** an Open dialog appears: `The remote PC asks for files: choose what to send`. Pick one file or
    several, and press `Open`. `Cancel` ends the download. Until you have answered, the remote PC shows
    nothing.
@@ -113,8 +116,9 @@ ones are on the remote PC again.
 - While paused, the transfer stops; at most 1 MiB that is already under way still arrives.
 - Text copies go on during a download, also while it is paused or a dialog is open.
 - A file that cannot be copied, for example because another program has locked it, is skipped. So is a file
-  whose name is too long for the folder, or is one that Windows keeps for a device, such as `CON`. A message
-  at the end names such files, the first ten if there are more.
+  whose name is too long for the folder, or is one that Windows keeps for a device, such as `CON`, and a
+  file on the main PC whose full path, with its folders, has 260 characters or more. A message at the end names
+  such files, the first ten if there are more.
 - If the disk is full, or you may not write to the folder, the download stops:
   `The files could not be saved:` with the reason, and on a new line `Finished files were kept.`
 - `The file window could not be shown on the main PC.` means that the Open dialog failed there. The reason is
@@ -146,10 +150,10 @@ directions and is separate from this program.
 ## Good to know
 
 - The clipboard carries only text, without its formatting. A copy without text, such as a picture or files,
-  and an empty copy are ignored: the remote clipboard keeps what it had. For files, use `Download file…`.
+  and an empty copy are ignored: the remote clipboard keeps what it had. For files, use `Download files…`.
 - Each text that arrives replaces what is on the remote clipboard.
 - A text over 1,000,000 bytes in UTF-8 (about 1 MB) is not sent, and the remote clipboard keeps what it had.
-  The tray menu on the remote PC says `last copy too large`. Letters such as Cyrillic ones take two bytes each.
+  The tray menu on the remote PC says `Last copy too large`. Letters such as Cyrillic ones take two bytes each.
 - Nothing is stored to be sent later. If the connection was not there yet, or drops in the middle of a copy,
   **copy the text again** once the icon is blue.
 - The same text copied twice within 2 seconds is sent once.

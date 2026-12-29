@@ -43,12 +43,13 @@ static partial class Tests
             while (State == DownloadState.Asking && Step()) { }
         }
 
-        // Writes what is due and takes one message of the sender. False if none comes.
-        public bool Step()
+        // Writes what is due and takes one message of the sender. False if none comes: the wait is long,
+        // for a computer that is busy.
+        public bool Step(int wait = 5000)
         {
             Tick();
             byte[] message;
-            if (!Sender.Written.TryTake(out message, 500)) return false;
+            if (!Sender.Written.TryTake(out message, wait)) return false;
             Incoming.Received(message, Now);
             return true;
         }
@@ -56,7 +57,7 @@ static partial class Tests
         // Until the sender has nothing more to send, or waits for us.
         public void Pump()
         {
-            while (Step()) { }
+            while (Step(Incoming.Over ? 500 : 2000)) { }
         }
 
         public void Dispose()

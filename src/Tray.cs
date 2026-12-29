@@ -12,13 +12,13 @@ enum LastCopy { None, Set, TooBig, Failed }
 
 static class Status
 {
-    public static string Connection(bool connected) { return connected ? "connected" : "not connected"; }
+    public static string Connection(bool connected) { return connected ? "Connected" : "Not connected"; }
 
     // The text of the download item, and whether it can be pressed. busy: until the end has been told.
     public static string Download(bool connected, bool busy, bool running, out bool enabled)
     {
         enabled = running || (connected && !busy);
-        return running ? "Cancel download" : "Download file\u2026";
+        return running ? "Cancel download" : "Download files\u2026";
     }
 
     public static string Copy(LastCopy last, DateTime at)
@@ -26,10 +26,10 @@ static class Status
         string time = at.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
         switch (last)
         {
-            case LastCopy.Set: return "last copy: " + time;
-            case LastCopy.TooBig: return "last copy too large (" + time + ")";
-            case LastCopy.Failed: return "last copy could not be set (" + time + ")";
-            default: return "no copy yet";
+            case LastCopy.Set: return "Last copy: " + time;
+            case LastCopy.TooBig: return "Last copy too large (" + time + ")";
+            case LastCopy.Failed: return "Last copy could not be set (" + time + ")";
+            default: return "No copy yet";
         }
     }
 }
@@ -61,7 +61,7 @@ class Tray : ApplicationContext
     public Tray(Func<bool> connected, Func<long> clock)
     {
         this.connected = connected;
-        downloads = new DownloadUi(clock);
+        downloads = new DownloadUi(connected, clock);
         // Made now: the first text can arrive at once, and BeginInvoke needs the handle.
         ui.CreateControl();
 

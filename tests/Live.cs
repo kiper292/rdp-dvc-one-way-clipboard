@@ -284,8 +284,7 @@ static class Live
         Arrives("7 a copy reaches the second channel", second, text);
         Nothing("7 and not the closed one", first, second);
 
-        Process[] mstsc = Process.GetProcessesByName("mstsc");
-        if (mstsc.Length > 0)
+        if (ClipPlugin.Program.Running("mstsc", Process.GetCurrentProcess().SessionId))
         {
             FileChecks(server, first, second);
             Console.WriteLine("skip 8 a real mstsc is running, so the plugin has to stay");

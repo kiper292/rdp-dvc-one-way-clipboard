@@ -3,13 +3,96 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using ClipPlugin;
 using Microsoft.Win32;
 
 static partial class Tests
 {
+    // Its writes wait while Open is not set.
+    class SlowChannel : IWTSVirtualChannel
+    {
+        public readonly ManualResetEventSlim Open = new ManualResetEventSlim(), Waiting = new ManualResetEventSlim();
+        public int Writes;
+
+        public int Write(uint size, IntPtr buffer, IntPtr reserved)
+        {
+            Interlocked.Increment(ref Writes);
+            Waiting.Set();
+            Open.Wait(5000);
+            return 0;
+        }
+
+        public int Close() { return 0; }
+    }
+
+    static int Say(ChannelCallback callback, string line)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(line);
+        IntPtr data = Marshal.AllocHGlobal(bytes.Length);
+        try
+        {
+            Marshal.Copy(bytes, 0, data, bytes.Length);
+            return callback.OnDataReceived((uint)bytes.Length, data);
+        }
+        finally { Marshal.FreeHGlobal(data); }
+    }
+
+    static void ReplyTests()
+    {
+        var slow = new SlowChannel();
+        var callback = new ChannelCallback(slow, new Channels(), new ClipSender(), Stopwatch.StartNew());
+        Say(callback, "beat");
+        bool waits = slow.Waiting.Wait(2000);
+        for (int i = 0; i < 1000; i++) Say(callback, "beat");
+        slow.Open.Set();
+        Within(2000, () => slow.Writes >= 2);
+        Thread.Sleep(200);          // any more would come now
+        Check("beats: one answer waits, however many come", waits && slow.Writes == 2);
+        Say(callback, "beat");
+        Check("beats: answered again after that", Within(2000, () => slow.Writes == 3));
+
+        // A thread that cannot be started, once.
+        Action<ThreadStart> none = run => { throw new OutOfMemoryException(); };
+        var queue = new ReplyQueue();
+        Action<ThreadStart> start = queue.Start;
+        queue.Start = none;
+        bool thrown = false;
+        int written = 0;
+        try { queue.Add(() => written += 1); }
+        catch (OutOfMemoryException) { thrown = true; }
+        queue.Start = start;
+        queue.Add(() => written += 10);
+        Check("replies: go on after a thread that did not start", thrown && Within(2000, () => written == 10));
+
+        callback.Replies.Start = none;
+        bool refused = Say(callback, "beat") != 0;
+        callback.Replies.Start = start;
+        Say(callback, "beat");
+        Check("beats: go on after a thread that did not start", refused && Within(2000, () => slow.Writes == 4));
+
+        using (var s = new Sending())
+        {
+            s.Say("pick");
+            Within(2000, () => s.Picks == 1);
+            s.Outgoing.Replies.Start = none;
+            thrown = false;
+            try { s.Say("beat"); }
+            catch (OutOfMemoryException) { thrown = true; }
+            s.Outgoing.Replies.Start = start;
+            s.Say("anything");
+            Check("beats: also on the files' channel", thrown && s.Next() == "beat");
+        }
+    }
+
     static void PluginTests()
     {
+        ReplyTests();
+        using (Process own = Process.GetCurrentProcess())
+            Check("needed: only by the mstsc of this session", ClipPlugin.Program.Running(own.ProcessName, own.SessionId)
+                && !ClipPlugin.Program.Running(own.ProcessName, own.SessionId + 1000));
+
         // A key of our own, so that a real registration stays as it is.
         const string root = @"Software\rdp-clip-test";
         Check("register: not the notifier's", new Guid(Registration.Clsid) != new Guid("8B33E0A8-DA17-4AD2-A957-F709E39049F8")
