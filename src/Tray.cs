@@ -16,7 +16,7 @@ static class Status
     // others too.
     public static string Connection(bool connected)
     {
-        return "One-way clipboard: " + (connected ? "Connected" : "Not connected");
+        return "One-way clipboard: " + (connected ? "connected" : "not connected");
     }
 
     // The text of the download item, and whether it can be pressed. busy: until the end has been told.
