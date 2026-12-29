@@ -35,7 +35,7 @@ The icon is a clipboard with a white arrow down.
 
 Click the icon to open the menu:
 
-- `Connected` or `Not connected`.
+- `One-way clipboard: Connected` or `One-way clipboard: Not connected`. The icon's tooltip says the same.
 - `No copy yet`, or what became of the last copy, with the time: `Last copy: 14:32:07`,
   `Last copy too large (14:32:07)` or `Last copy could not be set (14:32:07)`.
 - `Download files…` fetches files from the main PC. It is greyed out while not connected.

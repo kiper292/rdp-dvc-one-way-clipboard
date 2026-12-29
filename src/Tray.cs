@@ -12,7 +12,12 @@ enum LastCopy { None, Set, TooBig, Failed }
 
 static class Status
 {
-    public static string Connection(bool connected) { return connected ? "Connected" : "Not connected"; }
+    // The icon's tooltip and the menu's first line. It names the program: the tray holds the icons of
+    // others too.
+    public static string Connection(bool connected)
+    {
+        return "One-way clipboard: " + (connected ? "Connected" : "Not connected");
+    }
 
     // The text of the download item, and whether it can be pressed. busy: until the end has been told.
     public static string Download(bool connected, bool busy, bool running, out bool enabled)

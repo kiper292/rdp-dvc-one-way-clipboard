@@ -36,7 +36,8 @@ static partial class Tests
     static void TrayTests()
     {
         var at = new DateTime(2026, 12, 28, 14, 32, 7);
-        Check("status: connection", Status.Connection(true) == "Connected" && Status.Connection(false) == "Not connected");
+        Check("status: connection", Status.Connection(true) == "One-way clipboard: Connected"
+            && Status.Connection(false) == "One-way clipboard: Not connected");
         Check("status: no copy", Status.Copy(LastCopy.None, at) == "No copy yet");
         Check("status: a copy", Status.Copy(LastCopy.Set, at) == "Last copy: 14:32:07");
         Check("status: too large", Status.Copy(LastCopy.TooBig, at) == "Last copy too large (14:32:07)");
